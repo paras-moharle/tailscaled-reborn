@@ -1,11 +1,11 @@
 {
-  "version": "1.106.3",
-  "tag": "v1.106.3-android",
-  "longVersion": "1.106.3-t7e9999a53",
-  "gitCommit": "7e9999a533f50c39f18919e1879bc48cd963036c",
+  "version": "1.106.4",
+  "tag": "v1.106.4-android",
+  "longVersion": "1.106.4-t495fc46e0",
+  "gitCommit": "495fc46e0376ace00c2c941cafd9d43a7be01e73",
   "assets": {
-    "arm64": "tailscale_1.106.3_arm64.tgz"
+    "arm64": "tailscale_1.106.4_arm64.tgz"
   },
-  "publishedAtEpoch": 1796283870,
+  "publishedAtEpoch": 1796396466,
   "repo": "paras-moharle/tailscaled-reborn"
 }
