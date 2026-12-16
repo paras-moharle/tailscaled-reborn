@@ -97,7 +97,8 @@
 	</LinearLayout>
 
 	<!-- ── content ─────────────────────────────────────────────── -->
-	<FrameLayout
+	<com.paras.tailbridge.PageHost
+		android:id="@+id/pageHost"
 		android:layout_width="match_parent"
 		android:layout_height="0dp"
 		android:layout_weight="1">
@@ -188,7 +189,7 @@
 				android:paddingBottom="96dp" />
 		</ScrollView>
 
-	</FrameLayout>
+	</com.paras.tailbridge.PageHost>
 
 	<!-- ── navigation ────────────────────────────────────────────
 	     One mark, not four. Each item used to carry its own hidden pill,

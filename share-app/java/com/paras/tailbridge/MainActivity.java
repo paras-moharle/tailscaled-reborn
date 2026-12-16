@@ -171,16 +171,6 @@ public class MainActivity extends Activity {
 		applyWindowInsets();
 
 		pullSpinner = findViewById(R.id.pullSpinner);
-		final Runnable pullRefresh = () -> {
-			manualRefresh();
-			if (refreshBtn != null) {
-				refreshBtn.animate().rotationBy(360f).setDuration(520).start();
-			}
-		};
-		attachPullToRefresh(findViewById(R.id.scrollSend), pullRefresh);
-		attachPullToRefresh(findViewById(R.id.scrollDns), pullRefresh);
-		attachPullToRefresh(findViewById(R.id.scrollSettings), pullRefresh);
-		attachPullToRefresh(findViewById(R.id.scrollSystem), pullRefresh);
 
 		defaultTargets = getPreferences(0).getString("targets", "");
 		android.content.Intent launch = getIntent();
@@ -400,6 +390,8 @@ public class MainActivity extends Activity {
 				findViewById(R.id.scrollSettings),
 				findViewById(R.id.scrollSystem),
 		};
+		PageHost host = findViewById(R.id.pageHost);
+		host.bind(this, scrolls[n]);
 		boolean moved = prev != n;
 
 		for (int i = 0; i < scrolls.length; i++) {
@@ -434,6 +426,7 @@ public class MainActivity extends Activity {
 			int dir = n > prev ? 1 : -1;
 			for (int i = 0; i < scrolls.length; i++) {
 				scrolls[i].animate().cancel();
+				scrolls[i].setTranslationY(0f);
 				if (i != n && i != prev) {
 					scrolls[i].setVisibility(View.GONE);
 					scrolls[i].setAlpha(1f);
@@ -737,108 +730,29 @@ public class MainActivity extends Activity {
 		return "'" + s.replace("'", "'\\''") + "'";
 	}
 
-	private void attachPullToRefresh(android.widget.ScrollView sv, Runnable onPull) {
-		final int touchSlop = android.view.ViewConfiguration.get(this).getScaledTouchSlop();
-		final int trigger = dp(64);
-		final int travel = dp(40);
-		final float[] downY = {0f};
-		final float[] downX = {0f};
-		/** 0 = undecided, 1 = pulling down, 2 = swiping sideways. */
-		final int[] mode = {0};
-		final boolean[] armed = {false};
-		final ImageView spin = pullSpinner;
+	void drawPull(ScrollView page, float distance, int trigger) {
+		float pull = distance > trigger ? trigger + (distance - trigger) * 0.18f : distance;
+		page.setTranslationY(pull);
+		float progress = Math.min(1f, distance / dp(40));
+		ImageView spin = pullSpinner;
+		spin.clearAnimation();
+		spin.animate().cancel();
+		spin.setVisibility(View.VISIBLE);
+		spin.setAlpha(Math.min(1f, progress * 1.6f));
+		spin.setTranslationY((progress - 1f) * dp(38));
+		spin.setRotation(progress * 300f);
+		float scale = 0.72f + progress * 0.28f;
+		spin.setScaleX(scale);
+		spin.setScaleY(scale);
+	}
 
-		sv.setOnTouchListener((v, ev) -> {
-			switch (ev.getActionMasked()) {
-				case android.view.MotionEvent.ACTION_DOWN:
-					downX[0] = ev.getX();
-					downY[0] = ev.getY();
-					mode[0] = 0;
-					armed[0] = false;
-					return false;
-				case android.view.MotionEvent.ACTION_MOVE:
-					float dx = ev.getX() - downX[0];
-					float dy = ev.getY() - downY[0];
-					if (mode[0] == 0) {
-						// Whichever axis wins decides the gesture, and it is
-						// decided once: a touch that starts as a sideways
-						// swipe must not turn into a refresh halfway through.
-						if (Math.abs(dx) > touchSlop
-								&& Math.abs(dx) > Math.abs(dy) * 1.35f) {
-							mode[0] = 2;
-						} else if (dy > touchSlop && sv.getScrollY() <= 0
-								&& Math.abs(dy) > Math.abs(dx) * 1.35f) {
-							mode[0] = 1;
-						} else {
-							return false;
-						}
-					}
-					if (mode[0] == 2) {
-						// Consume the rest so the page does not scroll
-						// sideways under the finger; the move happens once,
-						// on release, with a real distance behind it.
-						return true;
-					}
-					float raw = (dy - touchSlop) * 0.5f;
-					if (raw <= 0f) {
-						return true;
-					}
-					boolean wasArmed = armed[0];
-					float pull = raw;
-					if (raw > trigger) {
-						armed[0] = true;
-						pull = trigger + (raw - trigger) * 0.18f;
-						if (!wasArmed) {
-							v.performHapticFeedback(
-									android.view.HapticFeedbackConstants.CLOCK_TICK);
-						}
-					}
-					v.setTranslationY(pull);
-					float pr = Math.min(1f, raw / travel);
-					if (spin != null) {
-						spin.clearAnimation();
-						spin.animate().cancel();
-						spin.setVisibility(View.VISIBLE);
-						spin.setAlpha(Math.min(1f, pr * 1.6f));
-						spin.setTranslationY(-dp(38) + pr * dp(38));
-						spin.setRotation(pr * 300f);
-						float s = 0.72f + pr * 0.28f;
-						spin.setScaleX(s);
-						spin.setScaleY(s);
-					}
-					return true;
-				case android.view.MotionEvent.ACTION_UP:
-				case android.view.MotionEvent.ACTION_CANCEL:
-					int gesture = mode[0];
-					mode[0] = 0;
-					if (gesture == 1) {
-						boolean fire = armed[0];
-						armed[0] = false;
-						settle(spin, v, fire);
-						if (fire) {
-							onPull.run();
-						}
-						return true;
-					}
-					armed[0] = false;
-					if (gesture == 2 && ev.getActionMasked()
-							== android.view.MotionEvent.ACTION_UP) {
-						float travelX = ev.getX() - downX[0];
-						float threshold = Math.max(dp(56), v.getWidth() * 0.18f);
-						if (Math.abs(travelX) > threshold) {
-							swipeTab(travelX < 0 ? 1 : -1);
-						}
-						return true;
-					}
-					return false;
-				default:
-					return false;
-			}
-		});
+	void finishPull(ScrollView page, boolean fire) {
+		settle(pullSpinner, page, fire);
+		if (fire) manualRefresh();
 	}
 
 	/** Move one tab in the direction of a finished horizontal swipe. */
-	private void swipeTab(int direction) {
+	void swipeTab(int direction) {
 		int next = currentTab + direction;
 		if (next < 0 || next >= navs.length) {
 			// At either end, nudge the bar so the gesture is acknowledged
