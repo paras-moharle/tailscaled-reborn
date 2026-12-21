@@ -1,0 +1,7 @@
+id=paras-tailscaled
+name=Tailscaled Reborn
+version=v2.0.0
+versionCode=02000000
+author=paras-moharle
+description=Rooted Tailscale with independent CLI and optional TailBridge.
+updateJson=https://raw.githubusercontent.com/paras-moharle/tailscaled-reborn/main/update.json

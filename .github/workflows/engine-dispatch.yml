@@ -1,0 +1,24 @@
+name: External engine discovery
+run-name: Qualify ${{ inputs.tag }}
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        type: string
+        required: true
+permissions:
+  contents: read
+  actions: read
+jobs:
+  candidate:
+    if: >-
+      github.repository == 'paras-moharle/tailscaled-reborn' &&
+      github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main' &&
+      vars.REBORN_RECORD_BUILDS == 'enabled' && vars.REBORN_SCHEDULER_ACTOR != '' &&
+      vars.EXTERNAL_ENGINE_CRON == 'enabled' && endsWith(github.actor, '[bot]') &&
+      github.actor == vars.REBORN_SCHEDULER_ACTOR && github.triggering_actor == github.actor
+    uses: ./.github/workflows/engine-build.yml
+    with:
+      tag: ${{ inputs.tag }}
+      patch: '1'
+      rebuild: false
