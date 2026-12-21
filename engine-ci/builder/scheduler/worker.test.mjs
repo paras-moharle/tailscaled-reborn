@@ -20,9 +20,12 @@ function fixture() {
     if(path.includes('/releases/tags/'))return ok({immutable:true,assets:f.asset?[{name:'tailscaled-arm64',digest:'sha256:'+id,state:'uploaded',size:123}]:[]})
     if(path.endsWith('engine-dispatch.yml'))return ok({state:f.enabled?'active':'disabled_manually'})
     if(path.endsWith('tailscaled-reborn'))return ok({default_branch:'main'})
-    if(path.endsWith('builder/release.json'))return ok({engine:{Version:'1.104.7'}})
-    if(path.includes('matching-refs'))return ok(f.receipt?[{object:{type:'tag',sha:'a'.repeat(40)},ref:'refs/tags/qualified/engine-'+f.tag+'-r1'}]:[])
-    if(path.includes('/git/tags/'))return ok({object:{type:'commit'},tag:'qualified/engine-'+f.tag+'-r1',message:'Host qualification run 1 artifact sha256:'+id})
+    if(path.endsWith('builder/release.json'))return ok({engine:{Version:f.pin||'1.104.7'}})
+    if(path.includes('matching-refs'))return ok(f.receipt?[{object:{type:'tag',sha:'a'.repeat(40)},ref:'refs/tags/qualified/engine-'+f.tag+'-r'+(f.revision||1)}]:[])
+    if(path.includes('/git/tags/'))return ok({object:{type:'commit',sha:'b'.repeat(40)},tag:'qualified/engine-'+f.tag+'-r'+(f.revision||1),message:'Host qualification run 1 artifact sha256:'+id})
+    if(path.endsWith('/actions/runs/1/artifacts'))return ok({artifacts:[{
+      name:'engine-'+f.tag+'-r'+(f.revision||1),digest:'sha256:'+(f.digest||id),expired:!!f.expired,
+      workflow_run:{id:1,head_sha:'b'.repeat(40),head_branch:'main'}}]})
     if(path.endsWith('/artifacts'))return ok({artifacts:f.artifacts||[]})
     if(path.includes('/actions/runs/'))return new Response(null,{status:404})
     if(path.endsWith('/runs'))return ok({workflow_runs:f.runs})
@@ -173,7 +176,7 @@ test('an uploaded artifact cannot mask failed receipt retention',async()=>{
   await f.tick()
   f.artifacts=[{name:'engine-'+f.tag+'-r1',expired:false,workflow_run:{head_branch:'main'}}]
   assert.match(String(await f.tick(1)),/receipt missing/)
-  assert.equal(f.calls.length,1)
+  assert.equal(f.calls.length,2)
   f.receipt=true
   assert.deepEqual(await f.tick(2),[])
 })
@@ -272,4 +275,44 @@ test('failed build and rejected patch remain failures after a successful dispatc
     assert.match(String(await f.tick(1)),/qualification failed/)
     assert.equal(f.calls.length,2)
   }
+})
+
+test('higher receipt supersedes failed r1 and expiry never redispatches',async()=>{
+  const f=fixture()
+  f.runs=[{id:1,status:'completed',conclusion:'failure',display_title:'Qualify '+f.tag}]
+  f.receipt=true
+  f.revision=12
+  assert.deepEqual(await f.tick(),[])
+  f.expired=true
+  assert.match(String(await f.tick(1)),/artifact expired/)
+  f.expired=false
+  f.digest='e'.repeat(64)
+  assert.match(String(await f.tick(2)),/artifact-mismatch/)
+  assert.equal(f.calls.length,0)
+})
+test('advanced manifest or promoted floor resolves previous reservation',async()=>{
+  for(const promoted of [false,true]){
+    const f=fixture()
+    await f.tick()
+    if(promoted) f.env.MONITOR_FEED='enabled'
+    else f.pin='1.106.7'
+    assert.deepEqual(await f.tick(1),[])
+    assert.equal(f.calls.length,1)
+  }
+})
+
+test('accepted dispatch, ambiguous POST and pending promotion have distinct reports',async()=>{
+  const f=fixture()
+  const notes=[]
+  const tick=(send=f.send)=>daily(f.env,start,send,async()=>'mock',notes)
+  assert.deepEqual(await tick(),[])
+  assert.match(notes.pop(),/accepted awaiting qualification/)
+  assert.deepEqual(await tick(),[])
+  assert.match(notes.pop(),/pending qualification/)
+  f.receipt=true
+  assert.deepEqual(await tick(),[])
+  assert.match(notes.pop(),/host qualified r1 awaiting promotion/)
+  f.receipt=false
+  f.store.clear()
+  assert.match(String(await tick((url,o)=>o.method==='POST'?new Response(null,{status:503}):f.send(url,o))),/dispatch failed/)
 })

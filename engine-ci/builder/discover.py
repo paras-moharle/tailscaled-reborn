@@ -1,4 +1,5 @@
 """Read-only stable candidate discovery. No write token or publication."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -54,10 +55,23 @@ def discover():
         return
     name = f"engine-{tag}-r{patch}"
     if os.environ.get("RECORD_BUILDS") == "enabled":
-        path = "tags/qualified/" + name
+        path = "tags/qualified/engine-" + tag + "-r"
         matches = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/git/matching-refs/{path}")
-        if any(row["ref"] == "refs/"+path for row in matches):
-            print("Host-qualified previously. For expired artifacts request a higher patch revision", name)
+        revisions = {int(row["ref"].rsplit("-r", 1)[1]): row for row in matches
+                     if re.fullmatch(re.escape("refs/"+path)+r"[1-9][0-9]{0,5}", row["ref"])}
+        if revisions and max(revisions) >= int(patch):
+            ref = revisions[max(revisions)]
+            obj = ref.get("object", {})
+            if obj.get("type") != "tag" or not re.fullmatch("[a-f0-9]{40}", obj.get("sha", "")):
+                raise ValueError("expected annotated qualification receipt")
+            receipt = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/git/tags/{obj['sha']}")
+            target = receipt.get("object", {})
+            if (receipt["tag"] != ref["ref"].removeprefix("refs/tags/") or
+                    target.get("type") != "commit" or not re.fullmatch("[a-f0-9]{40}", target.get("sha", "")) or
+                    not re.fullmatch(r"Host qualification run [1-9][0-9]* artifact sha256:[a-f0-9]{64}\s*",
+                                     receipt["message"])):
+                raise ValueError("invalid qualification receipt")
+            print("Existing host receipt. For expired artifacts request a higher revision", receipt["tag"])
             return
     if os.environ.get("DISTRIBUTION") == "enabled":
         # Protected branch receipt survives Actions artifact expiration.
@@ -73,10 +87,22 @@ def discover():
             print("Already promoted", name)
             return
     artifacts = api(f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/artifacts?name={name}&per_page=100")
-    if any(a["name"] == name and not a["expired"] and a["workflow_run"]["head_branch"] == os.environ["GITHUB_REF_NAME"]
-           for a in artifacts["artifacts"]):
-        print("Candidate already retained", name)
-        return
+    prior_uploads = [a for a in artifacts["artifacts"] if a["name"] == name
+                     and a["workflow_run"]["head_branch"] == os.environ["GITHUB_REF_NAME"]]
+    if prior_uploads:
+        if os.environ.get("RECORD_BUILDS") != "enabled":
+            print("Upload retained without qualification receipt", name)
+            return
+        # Never adopt an orphan. Allow one fresh qualification on the same inputs.
+        first = prior_uploads[0]
+        if (len(prior_uploads) != 1 or first["expired"] or
+                first["workflow_run"]["head_sha"] != os.environ["GITHUB_SHA"]):
+            raise ValueError("Unreceipted uploads ambiguous or expired. Review a higher revision")
+        created = datetime.fromisoformat(first["created_at"].replace("Z", "+00:00"))
+        if (datetime.now(timezone.utc) - created).total_seconds() < 3600:
+            print("Awaiting qualification receipt", name)
+            return
+        print("Missing receipt. Repeating complete qualification once", name)
     ref = f"refs/tags/{tag}"
     lines = subprocess.check_output(["git", "ls-remote", "--exit-code",
         "https://github.com/tailscale/tailscale.git", ref, ref + "^{}"], timeout=60, text=True)

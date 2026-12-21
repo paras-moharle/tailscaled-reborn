@@ -70,6 +70,14 @@ class Pipeline(unittest.TestCase):
         with patch.dict(discover.os.environ,dict(RECORD_BUILDS="enabled",GITHUB_REPOSITORY="a/b",
                 REQUESTED="",PATCH="1",REBUILD="false")), patch.object(discover,"api") as api, \
                 patch.object(discover.Path,"read_text",return_value='{"engine":{"Version":"1.104.7","Patch":1,"Source":"fixture"}}'):
-            api.side_effect=[release,[{"ref":"refs/tags/qualified/engine-v1.106.0-r1"}]]
+            name = "qualified/engine-v1.106.0-r12"
+            ref = dict(ref="refs/tags/"+name, object=dict(type="tag",sha="a"*40))
+            record = dict(tag=name, object=dict(type="commit",sha="b"*40),
+                          message="Host qualification run 1 artifact sha256:"+"c"*64)
+            api.side_effect=[release,[ref],record]
             discover.discover()
-            self.assertEqual(api.call_count,2)
+            self.assertEqual(api.call_count,3)
+            for bad in (dict(record,tag=name+"0"), dict(record,message="unqualified")):
+                api.side_effect=[release,[ref],bad]
+                with self.assertRaises(ValueError):
+                    discover.discover()

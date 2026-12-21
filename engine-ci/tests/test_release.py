@@ -144,3 +144,85 @@ class Release(unittest.TestCase):
                 else:
                     d.discover()
         self.assertIn("commit="+sha+"\n", out.read_text())
+
+    def test_requalify_orphan_once(self):
+        from builder import discover as d
+        from unittest.mock import patch
+        import time
+        tag = "v1.106.0"
+        sha = "a"*40
+        out = self.root/"recovered"
+        release = dict(tag_name=tag, draft=False, prerelease=False)
+        env = dict(RECORD_BUILDS="enabled", GITHUB_SHA=sha, GITHUB_OUTPUT=str(out),
+                   GITHUB_REPOSITORY="owner/project", GITHUB_REF_NAME="main", PATCH="1")
+        artifact = dict(name="engine-v1.106.0-r1", expired=False, created_at="2020-01-01T00:00:00Z",
+                        workflow_run=dict(head_branch="main", head_sha=sha))
+        with patch.dict(d.os.environ, env), patch.object(d, "api") as api, \
+                patch.object(d.subprocess, "check_output") as git, \
+                patch.object(d.urllib.request, "urlopen") as proxy, \
+                patch.object(d.Path, "read_text", return_value='{"engine":{"Version":"1.104.7","Patch":1,"Source":"fixture"}}'):
+            git.return_value = f"{sha} refs/tags/{tag}\n"
+            proxy.return_value = io.BytesIO(json.dumps(dict(Version=tag,Origin=dict(Hash=sha))).encode())
+            api.side_effect = [release, [], {"artifacts":[artifact]}]
+            d.discover()
+            self.assertTrue(out.exists())
+            for items in [[artifact,artifact],[dict(artifact,workflow_run=dict(head_branch="main",head_sha="b"*40))]]:
+                api.side_effect = [release, [], {"artifacts":items}]
+                with self.assertRaises(ValueError):
+                    d.discover()
+            api.side_effect = [release, [], {"artifacts":[dict(artifact,created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()))]}]
+            d.discover()
+            self.assertEqual(git.call_count,1)
+
+    def test_receipt_gate_with_fake_github(self):
+        import subprocess
+        import textwrap
+        workflow = (Path(__file__).parents[1]/"../.github/workflows/engine-receipt.yml").read_text()
+        self.assertNotIn("uses:", workflow)
+        self.assertIn("github.event.workflow_run.triggering_actor.login", workflow)
+        self.assertIn("github.event.workflow_run.head_repository.full_name", workflow)
+        script = textwrap.dedent(workflow.split("        run: |\n")[1])
+        stub = """
+        gh() {
+            case "$2" in
+              */commits/main) echo "$TIP" ;;
+              */runs/7) echo "$RESULT" ;;
+              */runs/7/artifacts) echo "$FILES" ;;
+              */artifacts/5/zip) printf %s "$BYTES" ;;
+              */git/tags) echo "tag-object" ;;
+              */git/refs) echo "created" ;;
+              *) return 1 ;;
+            esac
+        }
+        """
+        source = "a"*40
+        actor = dict(login="scheduler[bot]")
+        repo = "example/project"
+        trigger = "../.github/workflows/engine-dispatch.yml"
+        run = dict(path=trigger, actor=actor, triggering_actor=actor, run_attempt=1,
+                   status="completed", conclusion="success", head_repository=dict(full_name=repo),
+                   head_branch="main", head_sha=source)
+        ref = dict(head_sha=source, head_branch="main", id=7)
+        artifact = dict(name="engine-v1.106.7-r1", expired=False, size_in_bytes=4, id=5,
+                        workflow_run=ref, digest="sha256:"+hashlib.sha256(b"test").hexdigest())
+
+        def invoke(result=run, files=(artifact,), **changes):
+            env = dict(GITHUB_REPOSITORY=repo, RUN="7", ATTEMPT="1", ACTOR=actor["login"],
+                       SOURCE=source, TRIGGER=trigger, TIP=source, RESULT=json.dumps(result),
+                       FILES=json.dumps(dict(total_count=len(files), artifacts=files)), BYTES="test")
+            return subprocess.run(["bash", "-c", stub+script], env={**env, **changes},
+                                  capture_output=True, text=True)
+
+        ok = invoke()
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertEqual(ok.stdout.strip(), "created")
+        self.assertEqual(invoke(files=[]).stdout, "")
+        for failure in (invoke(BYTES="bad"), invoke(TIP="b"*40), invoke(ATTEMPT="2"),
+                        invoke(result=dict(run, conclusion="failure")),
+                        invoke(result=dict(run, actor=dict(login="other"))),
+                        invoke(result=dict(run, path="unrelated")),
+                        invoke(files=[artifact, artifact]), invoke(files=[dict(artifact, expired=True)]),
+                        invoke(files=[dict(artifact, workflow_run=dict(ref, id=8))]),
+                        invoke(files=[dict(artifact, name="engine-v1.106.7-r2")])):
+            self.assertNotEqual(failure.returncode, 0)
+            self.assertNotIn("created", failure.stdout)
