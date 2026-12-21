@@ -1,0 +1,21 @@
+{
+  "module": "paras-tailscaled",
+  "version": "v2.0.0",
+  "code": "02000000",
+  "app": "com.tailbridge",
+  "qualification": 1999999,
+  "stable": 2000000,
+  "certificate": "dd1645eb8a6d9514e9f1b2fc64ef7350457cc6814d8adda453b699209971a27a",
+  "engine": {
+    "Architecture": "android/arm64",
+    "Bundle": "paras-tailscaled/02000000:controller2:cli2:app2:filestore1",
+    "Dependencies": "80db3d9509c363578c55cfa6638d45ca65c94082b9183c7de497f330c290a0c7",
+    "Digest": "e7376c3cafb6dd8ba4c5d445d3853e236f7bc1d1955d6d7cdc6bdef2244bac28",
+    "Integrations": "ee7f8fb2ea95c94c70e97db1e92d0504ec14254bc28ac582c8feed480515996e",
+    "ModuleSum": "h1:UFEwT20+pFrRzvfAaotA3GboGB36bYE156nZYHG41iI=",
+    "Patch": 8,
+    "Source": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+    "Toolchain": "go1.27.5",
+    "Version": "1.106.7"
+  }
+}
