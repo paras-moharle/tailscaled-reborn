@@ -1,0 +1,75 @@
+name: Retain approved engine asset
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Reviewed qualification name, for example engine-v1.106.7-r1
+        required: true
+        type: string
+      digest:
+        description: Exact engine SHA256 from the approved offline canary
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: reborn-asset
+  cancel-in-progress: false
+jobs:
+  retain:
+    if: github.repository == 'paras-moharle/tailscaled-reborn' && github.ref == 'refs/heads/main' && github.actor == 'paras-moharle' && github.triggering_actor == github.actor && vars.REBORN_PROMOTION == 'enabled' && github.event_name == 'workflow_dispatch' && !endsWith(github.actor, '[bot]') && !endsWith(github.triggering_actor, '[bot]') && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    environment: engine-canary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Retain exact approved bytes without running build code
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ inputs.candidate }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$NAME" =~ ^engine-v([0-9]+\.[0-9]+\.[0-9]+)-r[1-9][0-9]{0,5}$ ]]
+          export VERSION="${BASH_REMATCH[1]}"
+          [[ "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          repo="repos/$GITHUB_REPOSITORY"
+          test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          ref=$(gh api "$repo/git/ref/tags/qualified/$NAME" --jq .object.sha)
+          receipt=$(gh api "$repo/git/tags/$ref")
+          jq -e --arg tag "qualified/$NAME" '.tag==$tag and .object.type=="commit"' <<<"$receipt" >/dev/null
+          source=$(jq -er .object.sha <<<"$receipt")
+          message=$(jq -er .message <<<"$receipt")
+          [[ "$message" =~ ^Host\ qualification\ run\ ([0-9]+)\ artifact\ sha256:([a-f0-9]{64})$ ]]
+          run="${BASH_REMATCH[1]}"
+          archive="${BASH_REMATCH[2]}"
+          gh api "$repo/actions/runs/$run" | jq -e --arg sha "$source" --arg repo "$GITHUB_REPOSITORY" '
+            .head_sha==$sha and .head_repository.full_name==$repo and .head_branch=="main" and
+            .conclusion=="success" and .actor.login==.triggering_actor.login and
+            (.path==".github/workflows/engine-watch.yml" or .path==".github/workflows/engine-dispatch.yml")'
+          id=$(gh api "$repo/actions/runs/$run/artifacts" | jq -er --arg n "$NAME" '.artifacts[]|select(.name==$n and .expired==false)|.id')
+          [[ "$id" =~ ^[0-9]+$ && "$source" =~ ^[0-9a-f]{40}$ ]]
+          gh api "$repo/actions/artifacts/$id/zip" > qualified.zip
+          echo "$archive  qualified.zip" | sha256sum -c -
+          env -u GH_TOKEN python3 - <<'PY'
+          import os,tarfile,zipfile
+          from pathlib import Path
+          with zipfile.ZipFile("qualified.zip") as z:
+              with z.open("tailscale_"+os.environ["VERSION"]+"_arm64.tgz") as stream:
+                  with tarfile.open(fileobj=stream,mode="r|gz") as tar:
+                      entry=tar.next()
+                      if not entry.isfile() or entry.name!="tailscaled" or entry.issparse() or not 64<=entry.size<=48<<20:
+                          raise ValueError("invalid engine")
+                      Path("tailscaled-arm64").write_bytes(tar.extractfile(entry).read())
+                      if tar.next() is not None:
+                          raise ValueError("unexpected second member")
+          PY
+          echo "$DIGEST  tailscaled-arm64" | sha256sum -c -
+          if ! gh api "$repo/releases/tags/engine-$DIGEST" --silent 2>/dev/null; then
+            gh release create "engine-$DIGEST" tailscaled-arm64 --target "$source" --repo "$GITHUB_REPOSITORY" \
+            --prerelease --latest=false --title "$NAME" --notes "Engine asset only. Stable eligibility requires signed Reborn metadata."
+          fi
+          gh api "$repo/releases/tags/engine-$DIGEST" | jq -e --arg digest "sha256:$DIGEST" '
+            .immutable and (.draft == false) and .prerelease and (.assets|length)==1 and
+            .assets[0].name=="tailscaled-arm64" and .assets[0].state=="uploaded" and .assets[0].digest==$digest'

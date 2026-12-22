@@ -93,8 +93,17 @@ def verify(ref,base,out):
     for key,name in [("Dependencies","dependencies.txt"),("Integrations","integrations.json")]:
         if hashlib.sha256(record(name)).hexdigest()!=evidence[key]:
             raise ValueError("audit record mismatch")
+    plan=json.loads(record("plan.json"))
+    identity=dict(Version=f["Upstream"],Digest=f["Digest"],**{k:q[k] for k in ("Bundle","Reborn","Source","Patch")})
+    if any(evidence[k]!=v for k,v in identity.items()):
+        raise ValueError("candidate identity mismatch")
+    expected=dict(identity, Evidence=q["Evidence"], Revision=f["Revision"], Serial=f["Targets"],
+                  Channel=q["Channel"], From=q.get("From") or None)
+    if any(plan[k]!=v for k,v in expected.items()):
+        raise ValueError("approval identity mismatch")
     receipt=f"records/engine-v{f['Upstream']}-r{q['Patch']}.json"
-    if q["Channel"]!="stable" or json.loads(git("cat-file","blob",new[receipt]))["Digest"]!=f["Digest"]:
+    approved={k:expected[k] for k in ("Version","Digest","Source","Reborn","Patch","Evidence","Revision")}
+    if q["Channel"]!="stable" or json.loads(git("cat-file","blob",new[receipt]))!=approved:
         raise ValueError("missing stable receipt")
 
 
