@@ -10,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from builder import feed
+from builder import feed, renew_timestamp
 from builder.promote import digest, plan, stage
 
 HELPER = ROOT/"next/helper"
@@ -147,13 +147,22 @@ def main(tmp, candidates):
             assert not delta.exists()
         else:
             raise AssertionError("invalid renewal")
-    run(tool,"renew",renewed,pin,k/"timestamp.pem",delta)
+    for bad, now in [("0"*64,None),(pin,datetime.now(timezone.utc)+timedelta(days=8))]:
+        try:
+            renew_timestamp.renew(tool,renewed,bad,k/"timestamp.pem",delta,now)
+        except ValueError:
+            assert not delta.exists()
+        else:
+            raise AssertionError("unsafe scheduled renewal")
+    assert renew_timestamp.renew(tool,renewed,pin,k/"timestamp.pem",delta)=="staged"
     assert {str(x.relative_to(delta)) for x in delta.rglob("*") if x.is_file()} == {"floor.json","metadata/timestamp.json"}
     # Replay the timestamp-only delta against the now-current authorization.
     # A new signature must not silently buy an additional window.
     current=tmp/"after-renewal"
     shutil.copytree(renewed,current,ignore=shutil.ignore_patterns("targets"))
     shutil.copytree(delta,current,dirs_exist_ok=True)
+    assert renew_timestamp.renew(tool,current,digest(current/"floor.json"),tmp/"missing-key",tmp/"unused")=="current"
+    assert not (tmp/"unused").exists()
     try:
         run(tool,"renew",current,digest(current/"floor.json"),k/"timestamp.pem",tmp/"duplicate")
     except subprocess.CalledProcessError:
