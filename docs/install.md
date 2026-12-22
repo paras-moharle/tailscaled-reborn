@@ -2,7 +2,7 @@
 
 [Project home](../README.md) · [All handbooks](README.md)
 
-**These instructions cover the upcoming release.** For the current stable package, see the [1.0.39 installation instructions](https://github.com/paras-moharle/tailscaled-reborn/blob/v1.0.39/README.md). Keep a way to recover locally without Tailscale. A module can affect boot and networking.
+**These instructions cover Tailscaled Reborn 2.0.0.** For the historical module, see the [1.0.39 installation instructions](https://github.com/paras-moharle/tailscaled-reborn/blob/v1.0.39/README.md). Keep a way to recover locally without Tailscale. A module can affect boot and networking.
 
 ## Check compatibility
 

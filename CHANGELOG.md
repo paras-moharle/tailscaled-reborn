@@ -2,7 +2,7 @@
 
 [Project home](README.md) · [Handbooks](docs/README.md) · [Upgrade instructions](docs/install.md#if-a-module-is-already-installed)
 
-## 2.0.0 — Unreleased
+## 2.0.0 — Installation testing
 
 TailBridge now manages file transfers, remote folders and network settings in one Android app. The rooted service maintains the Tailscale connection and receives files even if you skip the app.
 
@@ -54,7 +54,7 @@ Read the [migration guide](docs/install.md#upgrade-from-v1) before updating. Des
 
 ### Availability
 
-The [current stable release](https://github.com/paras-moharle/tailscaled-reborn/releases/latest) remains available. Signed packages for this version are pending upgrade testing and verification of the engine update channel.
+The signed engine channel is available for compatible installations. The module and companion are in private installation testing. Use the [latest stable release](https://github.com/paras-moharle/tailscaled-reborn/releases/latest) for existing installations.
 
 ---
 

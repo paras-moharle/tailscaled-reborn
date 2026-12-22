@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="CHANGELOG.md"><img alt="Release status · in development" src="https://img.shields.io/badge/release-in_development-829fff"></a>
+  <a href="https://github.com/paras-moharle/tailscaled-reborn/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/paras-moharle/tailscaled-reborn?sort=date&amp;label=stable&amp;color=829fff"></a>
   <a href="docs/install.md"><img alt="Root required · ARM64" src="https://img.shields.io/badge/root_required-ARM64-65d7e8"></a>
   <a href="LICENSE"><img alt="BSD 3-Clause license" src="https://img.shields.io/badge/license-BSD_3--Clause-ad98ff"></a>
 </p>
@@ -36,7 +36,7 @@
 
 **[Download the latest stable release](https://github.com/paras-moharle/tailscaled-reborn/releases/latest)**
 
-The screenshots and guides on this branch describe the upcoming release. For the current stable package, follow the [1.0.39 instructions](https://github.com/paras-moharle/tailscaled-reborn/blob/v1.0.39/README.md).
+Check the version on the release page before installing. For the historical module, use the [1.0.39 instructions](https://github.com/paras-moharle/tailscaled-reborn/blob/v1.0.39/README.md). The screenshots above show the new TailBridge app.
 
 **Tailscaled Reborn** runs the Tailscale daemon as a system service on rooted ARM64 Android phones. **TailBridge** puts your devices, files and network settings in one Android app. The module handles the connection and incoming files, so you can close the app or manage everything from [Termux](docs/usage.md).
 
@@ -125,16 +125,16 @@ See the [CLI handbook](docs/usage.md#termux) for more commands and the full scri
 | [DNS](docs/dns.md) | Keep an existing filter, test MagicDNS and see which changes affect other devices. |
 | [Networking](docs/network.md) | Choose an exit node, configure subnet routes or review incoming connections and Tailscale SSH. |
 | [ADB over Tailscale](docs/network.md#adb-over-tailscale) | Check whether a temporary debugging session is safe to enable, then revoke access. |
-| [Engine updates](docs/updates.md) | Understand verification, installation policies and rollback. Production distribution is pending. |
+| [Engine updates](docs/updates.md) | Understand verification, installation policies and rollback. |
 | [Troubleshooting](docs/help.md) | Recover from missing permissions, offline computers and interrupted transfers. |
 
 [Browse all handbooks](docs/README.md) · [Read the changelog](CHANGELOG.md)
 
 ## Build and contribute
 
-Start with the [source build instructions](docs/build.md) for the Android SDK, pinned Go and Gradle versions, local tests and packaging boundaries. Read [Contributing](CONTRIBUTING.md) before changing engine inputs.
+Start with the [source build instructions](docs/build.md) for the Android SDK, pinned Go and Gradle versions, local tests and packaging boundaries. Read [Contributing](docs/CONTRIBUTING.md) before changing engine inputs.
 
-[Security and private reporting](SECURITY.md) · [Contribution guidelines](CONTRIBUTING.md)
+[Security and private reporting](docs/SECURITY.md) · [Contribution guidelines](docs/CONTRIBUTING.md)
 
 ## Credits and license
 

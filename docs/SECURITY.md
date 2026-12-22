@@ -14,4 +14,4 @@ Never send authentication URLs, keys, certificates with private material, state 
 - Restrict shares and debugging to the smallest intended audience. Revoking access cannot remove existing copies.
 - Report cross-account access, unexpected writes, unsafe update acceptance or exposed debugging endpoints privately. Avoid testing on anyone else’s devices.
 
-[Update model](docs/updates.md) · [Recovery](docs/help.md)
+[Update model](updates.md) · [Recovery](help.md)

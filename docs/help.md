@@ -19,4 +19,4 @@ Start with the symptom you can see. For file issues, first check whether you sen
 
 **Can I run the official client too?** Avoid managing two overlapping Tailscale connections. A separate VPN-based filter can still affect routes or name resolution.
 
-**What should I include in a report?** Give Android version, architecture, manager version, installed module and app versions, expected behavior and minimal steps. Inspect the Diagnostics export preview and redact identifiers. Never attach raw state, full logs or private keys. See [Security](../SECURITY.md).
+**What should I include in a report?** Give Android version, architecture, manager version, installed module and app versions, expected behavior and minimal steps. Inspect the Diagnostics export preview and redact identifiers. Never attach raw state, full logs or private keys. See [Security](SECURITY.md).

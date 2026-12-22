@@ -59,4 +59,4 @@ bash builder/build-module.sh --compose-profile
 
 Development outputs go to `next/build/profile/modules/`. Use Full for offline packaging checks. Slim needs a matching retrievable engine at install time. A successful build does not authorize installation. Production packaging additionally requires a verified release APK, bootstrap trust and a separately approved distribution process.
 
-[Contribution guidelines](../CONTRIBUTING.md) · [Security boundaries](../SECURITY.md)
+[Contribution guidelines](CONTRIBUTING.md) · [Security boundaries](SECURITY.md)
