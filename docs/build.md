@@ -31,6 +31,10 @@ actionlint
 
 Keep the full history for installer tests that replay earlier service scripts. Preserve source checksums. Do not edit a release pin to make a mismatch pass.
 
+### Reproduce the GitHub qualification workspace
+
+In a fresh checkout, run `bash builder/prepare-engine-ci.sh` once. It assembles the ignored `engine-ci/` directory from committed source at HEAD and the CI-specific files in `builder/engine-ci/`. It refuses to overwrite an existing workspace. Run `(cd engine-ci && python3 -B -m unittest discover -s tests)` to check the isolated build and its workflow permissions. The main test suite reads the same active workflows under `.github/workflows/`.
+
 ## ARM64 engine and development modules
 
 Check [the manifest](../builder/release.json) before starting. The example targets Tailscale v1.106.7, Reborn revision 8. Source pins and integration inventory are part of the identity. Use a clean shell with no CI or signing variables. Allow space for Go caches and the state compatibility builds.

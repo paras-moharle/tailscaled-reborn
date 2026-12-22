@@ -17,10 +17,27 @@ class ReleaseTests(unittest.TestCase):
                 validate(bad)
 
     def test_workflow(self):
-        workflow = (ROOT/'tests/fixtures/workflows/release.yml').read_text()
-        for forbidden in ('push:', 'tags:', 'contents: write', 'secrets.', 'gh release'):
-            self.assertNotIn(forbidden, workflow)
-        self.assertIn('default_branch', workflow)
+        directory = ROOT / ".github/workflows"
+        self.assertFalse((directory / "release.yml").exists())
+        writers = {"engine-asset.yml": "engine-canary", "promote-engine.yml": "engine-stable"}
+        for path in sorted(directory.glob("*.y*ml")):
+            workflow = path.read_text()
+            with self.subTest(workflow=path.name):
+                for forbidden in ("push:", "tags:", "secrets.", "git push"):
+                    self.assertNotIn(forbidden, workflow)
+                if path.name != "engine-asset.yml":
+                    self.assertNotIn("gh release", workflow)
+                if path.name in writers:
+                    self.assertIn("environment: " + writers[path.name], workflow)
+                    self.assertIn("workflow_dispatch:", workflow)
+                    self.assertIn("default_branch", workflow)
+                elif path.name == "engine-receipt.yml":
+                    self.assertIn("workflow_run:", workflow)
+                    self.assertIn("qualified/", workflow)
+                    self.assertNotIn("uses:", workflow)
+                else:
+                    self.assertNotIn("contents: write", workflow)
+        self.assertTrue(all((directory / name).is_file() for name in writers))
 
     def test_legacy_idle(self):
         source = (ROOT/'customize.sh').read_text()

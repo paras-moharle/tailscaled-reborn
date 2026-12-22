@@ -28,9 +28,24 @@ class Pipeline(unittest.TestCase):
         for gate in ['cmp "dist/$archive"', 'builder/release.py "$verify"', "builder/fixtures/check-state.sh"]:
             self.assertLess(build.index(gate), build.index("actions/upload-artifact@"))
         self.assertEqual({p.name for p in workflows.glob("*.y*ml")},
-                         {"engine-"+x+".yml" for x in ("build","dispatch","watch","receipt")})
+                         {"engine-"+x+".yml" for x in ("build","dispatch","watch","receipt","asset","expiry")} | {"promote-engine.yml"})
         for path in workflows.glob("*.yml"):
             source = path.read_text()
+            if path.name in ("engine-asset.yml", "promote-engine.yml"):
+                self.assertIn("vars.REBORN_PROMOTION == 'enabled'", source)
+                self.assertIn("github.actor == 'paras-moharle'", source)
+                self.assertIn("github.triggering_actor == github.actor", source)
+                self.assertIn("github.ref == 'refs/heads/main'", source)
+                self.assertIn("environment: " + ("engine-canary" if path.name == "engine-asset.yml" else "engine-stable"), source)
+                self.assertNotIn("secrets.", source)
+                self.assertNotIn("workflow_call:", source)
+                self.assertNotIn("schedule:", source)
+                continue
+            if path.name == "engine-expiry.yml":
+                self.assertIn("contents: read", source)
+                self.assertNotIn("write", source)
+                self.assertNotIn("secrets.", source)
+                continue
             for forbidden in ("secrets.", "environment:", "actions: write", "git push", "gh release"):
                 self.assertNotIn(forbidden, source)
             if path.name != "engine-receipt.yml":

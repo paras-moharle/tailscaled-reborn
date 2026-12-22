@@ -58,3 +58,6 @@ credentials.json
 /next/qualification/
 /docs/assets/review/
 /docs/assets/screenshots/
+
+# Reconstructed from committed sources by builder/prepare-engine-ci.sh
+/engine-ci/
