@@ -1,0 +1,6 @@
+<resources>
+    <style name="TailBridgeLaunch" parent="LaunchBase">
+        <item name="android:windowSplashScreenBackground">@color/starting_surface</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@mipmap/ic_launcher</item>
+    </style>
+</resources>

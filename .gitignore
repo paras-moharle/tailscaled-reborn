@@ -7,3 +7,54 @@ share-app/keystore/
 # Python bytecode from local test runs
 __pycache__/
 *.pyc
+
+# Local verified Android build tools and dependency caches
+/.toolchains/
+
+# Local verification outputs and signing material
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env
+.env.*
+local.properties
+
+# Private visual references, never distribute originals
+/.local-reference/
+
+# Local-only scheduler deployment settings and Wrangler state
+/builder/scheduler/.local*.toml
+/builder/scheduler/.dev.vars*
+/builder/scheduler/.wrangler/
+
+# Local packages, dumps and publication drafts
+*.apk
+*.aab
+*.apks
+*.zip
+*.tgz
+*.tar.gz
+*.log
+*.hprof
+*.pfx
+*.pk8
+*.kdbx
+*.mobileprovision
+keystore.properties
+signing.properties
+credentials.json
+*.secret
+*.private
+*.bak
+*.orig
+*.patch.rej
+/screenshots/
+/captures/
+/local.properties
+/next/.gradle/
+/next/.kotlin/
+/next/qualification/
+/docs/assets/review/
+/docs/assets/screenshots/

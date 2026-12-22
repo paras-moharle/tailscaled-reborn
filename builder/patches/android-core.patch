@@ -13,371 +13,32 @@ index 20d2e7b..1ebaf84 100644
  		case distro.NixOS:
 diff --git a/clientupdate/clientupdate_android.go b/clientupdate/clientupdate_android.go
 new file mode 100644
-index 0000000..104def8
 --- /dev/null
 +++ b/clientupdate/clientupdate_android.go
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,24 @@
 +//go:build android
 +
 +package clientupdate
 +
 +import (
-+	"archive/tar"
-+	"compress/gzip"
-+	"encoding/json"
-+	"fmt"
-+	"io"
-+	"net/http"
-+	"os"
-+	"path/filepath"
-+	"regexp"
-+	"runtime"
-+	"strings"
-+
-+	"tailscale.com/util/cmpver"
++    "fmt"
++    "os"
++    "os/exec"
 +)
 +
-+const androidGitHubRepoURL = "https://api.github.com/repos/paras-moharle/tailscaled-reborn/releases"
-+
-+// updateAndroid handles Tailscale updates on Android (Magisk/system installation).
-+// Downloads release from GitHub and extracts binaries to the configured directory.
 +func (up *Updater) updateAndroid() error {
-+	// Get the download and extract directories
-+	downloadDir, dirExtract, err := androidDirectories()
-+	if err != nil {
-+		return err
-+	}
-+
-+	// Determine the actual track based on current version if not explicitly set
-+	// This fixes the issue where CurrentTrack incorrectly identifies -pre builds as stable
-+	// when the minor version is even (e.g., 1.84.3-pre has minor=84 which is even)
-+	track := up.Track
-+	if track == "" || track == CurrentTrack {
-+		if strings.Contains(up.currentVersion, "-pre") || strings.Contains(up.currentVersion, "-dev") {
-+			track = UnstableTrack
-+		} else {
-+			track = StableTrack
-+		}
-+	}
-+
-+	// Fetch the release information
-+	repoURL := androidGitHubRepoURL
-+	if up.Version != "" {
-+		repoURL = fmt.Sprintf(repoURL+"/tags/v%s-android", up.Version)
-+	} else if track == UnstableTrack {
-+		// For unstable track, fetch all releases to get the latest (including pre-releases)
-+		repoURL = androidGitHubRepoURL
-+	} else {
-+		repoURL = repoURL + "/latest"
-+	}
-+
-+	release, ver, err := fetchAndroidRelease(repoURL, track)
-+	if err != nil {
-+		return err
-+	}
-+
-+	// Confirm the update with the user (allow downgrades when specific version is requested)
-+	if !confirmAndroidUpdate(up, ver) {
-+		return nil
-+	}
-+
-+	// Find the matching asset for the current architecture
-+	assetURL, err := findAndroidAsset(release, ver)
-+	if err != nil {
-+		return err
-+	}
-+
-+	// Download the asset
-+	downloadPath, err := downloadAndroidAsset(assetURL, downloadDir, ver)
-+	if err != nil {
-+		return err
-+	}
-+
-+	// Extract and install
-+	if err := extractAndInstallAndroid(downloadPath, dirExtract, up.Logf); err != nil {
-+		return err
-+	}
-+
-+	// Cleanup
-+	_ = os.RemoveAll(downloadDir)
-+
-+	up.Logf("Please restart the tailscaled service to apply the update.")
-+	return nil
-+}
-+
-+// confirmAndroidUpdate confirms the update with the user, allowing downgrades when a specific version is requested
-+func confirmAndroidUpdate(up *Updater, ver string) bool {
-+	// Allow downgrades when a specific version is requested
-+	if up.Version != "" {
-+		if up.Confirm != nil {
-+			return up.Confirm(ver)
-+		}
-+		return true
-+	}
-+
-+	// Determine the current track based on the current version
-+	currentTrack := StableTrack
-+	if strings.Contains(up.currentVersion, "-pre") || strings.Contains(up.currentVersion, "-dev") {
-+		currentTrack = UnstableTrack
-+	}
-+
-+	// Determine the requested track (default to current track if not specified)
-+	requestedTrack := up.Track
-+	if requestedTrack == "" {
-+		requestedTrack = currentTrack
-+	}
-+
-+	// Only check version when we're not switching tracks
-+	if requestedTrack == currentTrack {
-+		switch c := cmpver.Compare(up.currentVersion, ver); {
-+		case c == 0:
-+			up.Logf("already running %v version %v; no update needed", currentTrack, ver)
-+			return false
-+		case c > 0:
-+			up.Logf("installed %v version %v is newer than the latest available version %v; no update needed", currentTrack, up.currentVersion, ver)
-+			return false
-+		}
-+	}
-+	if up.Confirm != nil {
-+		return up.Confirm(ver)
-+	}
-+	return true
-+}
-+
-+// androidDirectories returns the download and extract directories for Android updates
-+// downloadDir: uses TempDir, fallback to current working directory
-+// extractDir: uses the directory of the current executable
-+func androidDirectories() (downloadDir, extractDir string, err error) {
-+	// Determine download directory: TempDir -> cwd -> /tmp
-+	downloadDir = os.TempDir()
-+	if downloadDir == "" {
-+		wd, err := os.Getwd()
-+		if err != nil || wd == "" {
-+			downloadDir = "."
-+		} else {
-+			downloadDir = wd
-+		}
-+	}
-+	downloadDir = filepath.Join(downloadDir, "tailscale-android-update")
-+
-+	// Determine extract directory: symlink -> executable -> cwd -> "."
-+	executable, err := os.Executable()
-+	if err == nil {
-+		// Try to resolve symlinks first
-+		realPath, err := filepath.EvalSymlinks(executable)
-+		if err == nil && realPath != "" {
-+			extractDir = filepath.Dir(realPath)
-+		} else if executable != "" {
-+			// Fallback to executable directory
-+			extractDir = filepath.Dir(executable)
-+		}
-+	}
-+
-+	// If still empty, try current working directory
-+	if extractDir == "" {
-+		wd, err := os.Getwd()
-+		if err == nil && wd != "" {
-+			extractDir = wd
-+		}
-+	}
-+
-+	// Last resort: current directory
-+	if extractDir == "" {
-+		extractDir = "."
-+	}
-+
-+	return downloadDir, extractDir, nil
-+}
-+
-+// fetchAndroidRelease fetches release information from GitHub API
-+// If track is "unstable", it fetches from all releases including pre-releases
-+// Otherwise, it only fetches stable releases
-+func fetchAndroidRelease(repoURL, track string) (release struct {
-+	TagName string `json:"tag_name"`
-+	Assets  []struct {
-+		Name string `json:"name"`
-+		URL  string `json:"browser_download_url"`
-+	} `json:"assets"`
-+	Prerelease bool `json:"prerelease"`
-+}, ver string, err error) {
-+	resp, err := http.Get(repoURL)
-+	if err != nil {
-+		return release, "", fmt.Errorf("failed to fetch releases: %w", err)
-+	}
-+	defer resp.Body.Close()
-+
-+	if resp.StatusCode != http.StatusOK {
-+		return release, "", fmt.Errorf("unexpected status code: %d", resp.StatusCode)
-+	}
-+
-+	// Check if we're fetching all releases (for unstable track)
-+	if strings.HasSuffix(repoURL, "/releases") {
-+		// Fetch all releases and find the latest one (including pre-releases)
-+		var releases []struct {
-+			TagName string `json:"tag_name"`
-+			Assets  []struct {
-+				Name string `json:"name"`
-+				URL  string `json:"browser_download_url"`
-+			} `json:"assets"`
-+			Prerelease bool `json:"prerelease"`
-+		}
-+
-+		if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
-+			return release, "", fmt.Errorf("failed to decode releases metadata: %w", err)
-+		}
-+
-+		if len(releases) == 0 {
-+			return release, "", fmt.Errorf("no releases found")
-+		}
-+
-+		// Get the first release (latest)
-+		release.TagName = releases[0].TagName
-+		release.Assets = releases[0].Assets
-+		release.Prerelease = releases[0].Prerelease
-+	} else {
-+		// Single release (latest or specific tag)
-+		if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
-+			return release, "", fmt.Errorf("failed to decode release metadata: %w", err)
-+		}
-+	}
-+
-+	// If fetching latest and it's a pre-release, skip it for stable track
-+	if track != UnstableTrack && release.Prerelease {
-+		return release, "", fmt.Errorf("latest release is a pre-release; use --track=unstable to update to pre-releases")
-+	}
-+
-+	ver = strings.TrimPrefix(release.TagName, "v")
-+	// For pre-releases, convert -android-pre to -pre
-+	if strings.HasSuffix(ver, "-android-pre") {
-+		ver = strings.TrimSuffix(ver, "-android-pre")
-+		ver = ver + "-pre"
-+	} else {
-+		ver = strings.TrimSuffix(ver, "-android")
-+	}
-+
-+	return release, ver, nil
-+}
-+
-+// findAndroidAsset finds the correct asset for the current architecture
-+func findAndroidAsset(release struct {
-+	TagName string `json:"tag_name"`
-+	Assets  []struct {
-+		Name string `json:"name"`
-+		URL  string `json:"browser_download_url"`
-+	} `json:"assets"`
-+	Prerelease bool `json:"prerelease"`
-+}, ver string) (assetURL string, err error) {
-+	if runtime.GOARCH != "arm64" && runtime.GOARCH != "arm" {
-+		return "", fmt.Errorf("unsupported architecture: %s", runtime.GOARCH)
-+	}
-+
-+	// Strip the -pre suffix from version for asset name matching
-+	// GitHub release assets are named without -pre (e.g., tailscale_1.84.3_arm64.tgz)
-+	assetVer := strings.TrimSuffix(ver, "-pre")
-+	assetsName := fmt.Sprintf(`tailscale_%s_%s.tgz`, assetVer, runtime.GOARCH)
-+	for _, asset := range release.Assets {
-+		matched, err := regexp.MatchString(`^`+assetsName+`$`, asset.Name)
-+		if err != nil {
-+			return "", fmt.Errorf("failed to match asset name: %w", err)
-+		}
-+		if matched {
-+			return asset.URL, nil
-+		}
-+	}
-+
-+	return "", fmt.Errorf("error while fetch release for arch %q, asset name %q, download manually on %q", runtime.GOARCH, assetsName, androidGitHubRepoURL)
-+}
-+
-+// downloadAndroidAsset downloads the release asset
-+func downloadAndroidAsset(assetURL, downloadDir, ver string) (downloadPath string, err error) {
-+	resp, err := http.Get(assetURL)
-+	if err != nil {
-+		return "", fmt.Errorf("failed to download asset: %w", err)
-+	}
-+	defer resp.Body.Close()
-+
-+	if resp.StatusCode != http.StatusOK {
-+		return "", fmt.Errorf("unexpected status code while downloading asset: %d", resp.StatusCode)
-+	}
-+
-+	if err := os.MkdirAll(downloadDir, 0755); err != nil {
-+		return "", fmt.Errorf("failed to create download directory: %w", err)
-+	}
-+
-+	// Strip the -pre suffix from version for asset name (matches GitHub release asset naming)
-+	assetVer := strings.TrimSuffix(ver, "-pre")
-+	assetsName := fmt.Sprintf(`tailscale_%s_%s.tgz`, assetVer, runtime.GOARCH)
-+	downloadPath = filepath.Join(downloadDir, assetsName)
-+	out, err := os.Create(downloadPath)
-+	if err != nil {
-+		return "", fmt.Errorf("failed to create file: %w", err)
-+	}
-+	defer out.Close()
-+
-+	if _, err := io.Copy(out, resp.Body); err != nil {
-+		return "", fmt.Errorf("failed to save downloaded file: %w", err)
-+	}
-+
-+	return downloadPath, nil
-+}
-+
-+// extractAndInstallAndroid extracts and installs the downloaded tarball
-+func extractAndInstallAndroid(downloadPath, dirExtract string, logf func(string, ...interface{})) error {
-+	file, err := os.Open(downloadPath)
-+	if err != nil {
-+		return fmt.Errorf("failed to open downloaded file: %w", err)
-+	}
-+	defer file.Close()
-+
-+	gzipReader, err := gzip.NewReader(file)
-+	if err != nil {
-+		return fmt.Errorf("failed to create gzip reader: %w", err)
-+	}
-+	defer gzipReader.Close()
-+
-+	tarReader := tar.NewReader(gzipReader)
-+	for {
-+		header, err := tarReader.Next()
-+		if err == io.EOF {
-+			break
-+		}
-+		if err != nil {
-+			return fmt.Errorf("failed to read tar header: %w", err)
-+		}
-+
-+		if header.Typeflag != tar.TypeReg {
-+			continue
-+		}
-+
-+		// Only extract tailscaled binary
-+		if header.Name != "tailscaled" {
-+			continue
-+		}
-+
-+		// Install as "tailscaled" in the extract directory
-+		destPath := filepath.Join(dirExtract, "tailscaled")
-+		destFile, err := os.Create(destPath + ".new")
-+		if err != nil {
-+			return fmt.Errorf("failed to create destination file: %w", err)
-+		}
-+		defer destFile.Close()
-+
-+		if _, err := io.Copy(destFile, tarReader); err != nil {
-+			return fmt.Errorf("failed to extract file: %w", err)
-+		}
-+
-+		if err := os.Chmod(destPath+".new", os.FileMode(0755)|os.ModePerm); err != nil {
-+			return fmt.Errorf("failed to set executable permissions: %w", err)
-+		}
-+
-+		if err := os.Rename(destPath+".new", destPath); err != nil {
-+			return fmt.Errorf("failed to rename file: %w", err)
-+		}
-+
-+		logf("Extracted %s to %s", header.Name, destPath)
-+	}
-+
-+	return nil
++    if up.Track == UnstableTrack {
++        return fmt.Errorf("no trusted unstable channel configured")
++    }
++    if !up.Confirm("verified Reborn release") {
++        return nil
++    }
++    cmd := exec.Command("/data/adb/tailscale/scripts/tailscaled.update", "run")
++    if up.Version != "" {
++        cmd.Env = append(os.Environ(), "REBORN_EXPECT_VERSION="+up.Version)
++    }
++    cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
++    return cmd.Run()
 +}
 diff --git a/clientupdate/clientupdate_notandroid.go b/clientupdate/clientupdate_notandroid.go
 new file mode 100644
@@ -628,10 +289,9 @@ index ac40ce5..8a13371 100644
  		d := filepath.Join(cacheDir, "Tailscale")
 diff --git a/net/dns/manager_android.go b/net/dns/manager_android.go
 new file mode 100644
-index 0000000..86ed434
 --- /dev/null
 +++ b/net/dns/manager_android.go
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,19 @@
 +// Copyright (c) Tailscale Inc & AUTHORS
 +// SPDX-License-Identifier: BSD-3-Clause
 +
@@ -640,109 +300,30 @@ index 0000000..86ed434
 +package dns
 +
 +import (
-+	"github.com/coreos/go-iptables/iptables"
 +	"tailscale.com/control/controlknobs"
 +	"tailscale.com/health"
-+	"tailscale.com/net/tsaddr"
 +	"tailscale.com/types/logger"
 +	"tailscale.com/util/eventbus"
 +	"tailscale.com/util/syspolicy/policyclient"
 +)
 +
-+type androidManager struct {
-+	logf     logger.Logf
-+	hijacked bool
++// Keep Quad100 available to explicit clients. Never capture Android or VPN DNS.
++func NewOSConfigurator(_ logger.Logf, _ *health.Tracker, _ *eventbus.Bus, _ policyclient.Client, _ *controlknobs.Knobs, _ string) (OSConfigurator, error) {
++	return NewNoopManager()
 +}
-+
-+func NewOSConfigurator(logf logger.Logf, _ *health.Tracker, _ *eventbus.Bus, _ policyclient.Client, _ *controlknobs.Knobs, _ string) (OSConfigurator, error) {
-+	return &androidManager{logf: logf}, nil
-+}
-+
-+func (m *androidManager) SetDNS(cfg OSConfig) error {
-+	shouldHijack := len(cfg.Nameservers) > 0
-+
-+	if shouldHijack && !m.hijacked {
-+		// Enable DNS hijacking
-+		if err := setDNSRules(false, true); err != nil {
-+			m.logf("dns: failed to setup rules: %v", err)
-+			return err
-+		}
-+		if err := setDNSRules(true, true); err != nil {
-+			m.logf("dns: ipv6 rules failed (non-fatal): %v", err)
-+		}
-+		m.hijacked = true
-+		m.logf("dns: hijack enabled")
-+	} else if !shouldHijack {
-+		// Always clean up rules when DNS is disabled, regardless of tracked state
-+		if err := setDNSRules(false, false); err != nil {
-+			m.logf("dns: failed to remove rules: %v", err)
-+		}
-+		if err := setDNSRules(true, false); err != nil {
-+			m.logf("dns: ipv6 rules removal failed (non-fatal): %v", err)
-+		}
-+		if m.hijacked {
-+			m.hijacked = false
-+			m.logf("dns: hijack disabled")
-+		}
-+	}
-+	return nil
-+}
-+
-+func (m *androidManager) SupportsSplitDNS() bool {
-+	return false
-+}
-+
-+func (m *androidManager) GetBaseConfig() (OSConfig, error) {
-+	return OSConfig{}, nil
-+}
-+
-+func (m *androidManager) Close() error {
-+	if m.hijacked {
-+		setDNSRules(false, false)
-+		setDNSRules(true, false)
-+		m.hijacked = false
-+		m.logf("dns: hijack disabled")
-+	}
-+	return nil
-+}
-+
-+func setDNSRules(ipv6 bool, add bool) error {
-+	proto := iptables.ProtocolIPv4
-+	dnsIP := tsaddr.TailscaleServiceIPString
-+	if ipv6 {
-+		proto = iptables.ProtocolIPv6
-+		dnsIP = tsaddr.TailscaleServiceIPv6String
-+	}
-+
-+	ipt, err := iptables.NewWithProtocol(proto)
-+	if err != nil {
-+		return err
-+	}
-+
-+	rules := []struct {
-+		table string
-+		chain string
-+		args  []string
-+	}{
-+		// Redirect local DNS to Tailscale (exclude tun interfaces)
-+		{"nat", "OUTPUT", []string{"!", "-o", "tun+", "!", "-d", dnsIP, "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsIP + ":53"}},
-+		// Redirect hotspot DNS to Tailscale (exclude tun interfaces)
-+		{"nat", "PREROUTING", []string{"!", "-i", "tun+", "-p", "udp", "--dport", "53", "-j", "DNAT", "--to-destination", dnsIP + ":53"}},
-+	}
-+
-+	for _, rule := range rules {
-+		if add {
-+			err := ipt.Append(rule.table, rule.chain, rule.args...)
-+			if err != nil {
-+				return err
-+			}
-+		} else {
-+			ipt.Delete(rule.table, rule.chain, rule.args...)
-+		}
-+	}
-+
-+	return nil
-+}
+diff --git a/net/dns/manager.go b/net/dns/manager.go
+--- a/net/dns/manager.go
++++ b/net/dns/manager.go
+@@ -375,7 +375,8 @@
+ 		// case where cfg is entirely zero, in which case these
+ 		// configs clear all Tailscale DNS settings.
+ 		return rcfg, ocfg, nil
+-	case cfg.hasDefaultIPResolversOnly() && !cfg.hasHostsWithoutSplitDNSRoutes():
++	// Android uses explicit Quad100 queries, with no OS nameserver installation.
++	case runtime.GOOS != "android" && cfg.hasDefaultIPResolversOnly() && !cfg.hasHostsWithoutSplitDNSRoutes():
+ 		// Trivial CorpDNS configuration, just override the OS resolver.
+ 		//
+ 		// If there are hosts (ExtraRecords) that are not covered by an existing
 diff --git a/net/dns/resolvconfpath_android.go b/net/dns/resolvconfpath_android.go
 new file mode 100644
 index 0000000..5c5ffa0
@@ -1425,7 +1006,6 @@ index 0ecd9e2..6155be4 100644
  	dst := p.Dst.Addr()
  	serviceName, isVIPServiceIP := ns.atomicIPVIPServiceMap.Load()[dst]
 diff --git a/wgengine/router/osrouter/router_linux.go b/wgengine/router/osrouter/router_linux.go
-index c8b31d0..91ce90f 100644
 --- a/wgengine/router/osrouter/router_linux.go
 +++ b/wgengine/router/osrouter/router_linux.go
 @@ -1,7 +1,7 @@
@@ -1445,96 +1025,127 @@ index c8b31d0..91ce90f 100644
  	"slices"
  	"strconv"
  	"strings"
-@@ -587,8 +588,10 @@ func (r *linuxRouter) Set(cfg *router.Config) error {
+@@ -62,6 +63,7 @@
+ )
+ 
+ type linuxRouter struct {
++	android       androidRouting
+ 	closed        atomic.Bool
+ 	logf          func(fmt string, args ...any)
+ 	tunname       string
+@@ -343,7 +345,13 @@
+ // about the priority number. We could just do this in response to any netlink
+ // change. Filtering by known priority ranges cuts back on some logspam.
+ func (r *linuxRouter) onIPRuleDeleted(table uint8, priority uint32) {
+-	if int(priority) < r.ipPolicyPrefBase || int(priority) >= (r.ipPolicyPrefBase+100) {
++	if runtime.GOOS == "android" {
++		switch int(priority) - r.ipPolicyPrefBase {
++		case 7300, 7801, 7802, 7803:
++		default:
++			return
++		}
++	} else if int(priority) < r.ipPolicyPrefBase || int(priority) >= (r.ipPolicyPrefBase+100) {
+ 		// Not our rule.
+ 		return
  	}
+@@ -361,6 +369,20 @@
+ 
+ 	time.AfterFunc(rr.Delay()+250*time.Millisecond, func() {
+ 		if r.ruleRestorePending.Swap(false) && !r.closed.Load() {
++			if runtime.GOOS == "android" {
++				r.mu.Lock()
++				defer r.mu.Unlock()
++				if r.closed.Load() {
++					return
++				}
++				if err := r.justAddIPRules(); err != nil {
++					r.logf("Reborn policy refresh: %v", err)
++				}
++				if err := r.android.forward(r.android.advertising, forwardingSwitches, requestForwarding); err != nil {
++					r.logf("Reborn forwarding: %v", err)
++				}
++				return
++			}
+ 			r.logf("somebody (likely systemd-networkd) deleted ip rules; restoring Tailscale's")
+ 			r.justAddIPRules()
+ 		}
+@@ -376,6 +398,13 @@
+ 	if err := r.addIPRules(); err != nil {
+ 		return fmt.Errorf("adding IP rules: %w", err)
+ 	}
++	if runtime.GOOS == "android" && r.netMon != nil && r.unregNetMon == nil {
++		r.unregNetMon = r.netMon.RegisterChangeCallback(func(d *netmon.ChangeDelta) {
++			if !r.closed.Load() && (d.DefaultInterfaceChanged || d.AvailableProtocolsChanged || d.InterfaceIPsChanged || d.TimeJumped()) {
++				r.onIPRuleDeleted(0, uint32(r.ipPolicyPrefBase+7300))
++			}
++		})
++	}
+ 	if err := r.upInterface(); err != nil {
+ 		return fmt.Errorf("bringing interface up: %w", err)
+ 	}
+@@ -387,6 +416,14 @@
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+ 	r.closed.Store(true)
++	if runtime.GOOS == "android" {
++		if err := r.android.forward(false, forwardingSwitches, requestForwarding); err != nil {
++			r.logf("Reborn release: %v", err)
++		}
++		if err := r.delIPRules(); err != nil {
++			r.logf("Reborn cleanup: %v", err)
++		}
++	}
+ 	if r.unregNetMon != nil {
+ 		r.unregNetMon()
+ 	}
+@@ -588,7 +625,11 @@
  
  	// Issue 11405: enable IP forwarding on gokrazy.
-+
-+	// Also enable IP forwarding on Android.
  	advertisingRoutes := len(cfg.SubnetRoutes) > 0
 -	if getDistroFunc() == distro.Gokrazy && advertisingRoutes {
-+	if (getDistroFunc() == distro.Gokrazy || runtime.GOOS == "android") && advertisingRoutes {
++	if runtime.GOOS == "android" {
++		if err := r.android.forward(advertisingRoutes, forwardingSwitches, requestForwarding); err != nil {
++			r.logf("Reborn forwarding: %v", err)
++		}
++	} else if getDistroFunc() == distro.Gokrazy && advertisingRoutes {
  		r.enableIPForwarding()
  	}
  
-@@ -1646,11 +1649,80 @@ func mustRouteTable(num int) RouteTable {
- 	},
- }
- 
-+// detectAndroidDefaultTable returns the routing table number for the current
-+// default route on Android. Returns 0 if detection fails.
-+func detectAndroidDefaultTable() int {
-+	routes, err := netlink.RouteGet(net.IPv4(8, 8, 8, 8))
-+	if err != nil || len(routes) == 0 {
-+		return 0
-+	}
-+	if routes[0].Table > 0 {
-+		return routes[0].Table
-+	}
-+	return 0
-+}
-+
-+// getAndroidIPRules returns Android-specific IP rules, including a dynamic
-+// exit node rule that uses the current default network's routing table.
-+func getAndroidIPRules() []netlink.Rule {
-+	rules := []netlink.Rule{
-+		// Priority 7300 (12500): Tailscale CGNAT range (100.64.0.0/10) always uses table 52, before VPN rules
-+		// This ensures peer-to-peer traffic doesn't go through other VPNs
-+		{
-+			Priority: 7300, // 5200 + 7300 = 12500
-+			Dst:      netipx.PrefixIPNet(netip.MustParsePrefix("100.64.0.0/10")),
-+			Table:    tailscaleRouteTable.Num,
-+		},
-+		{
-+			Priority: 7300, // 5200 + 7300 = 12500
-+			Dst:      netipx.PrefixIPNet(netip.MustParsePrefix("fd7a:115c:a1e0::/48")),
-+			Table:    tailscaleRouteTable.Num,
-+		},
-+
-+		// Priority 13001: lookup main table for reply traffic marked with SubnetRouteMark.
-+		// Un-NATed replies to hotspot clients need the downstream subnet route
-+		// (e.g. 10.45.158.0/24 dev wlan2) which the kernel adds to the main table.
-+		{
-+			Priority: 7801,                            // 5200 + 7801 = 13001
-+			Mark:     tsconst.LinuxSubnetRouteMarkNum, // 0x8000000
-+			Mask:     tsconst.LinuxFwmarkMaskNum,      // 0x1e000000
-+			Table:    mainRouteTable.Num,              // 254
-+		},
-+
-+		// Priority 13001: after Android VPN rules at 13000, before default network (14999+)
-+		// When VPN active: VPN rules at 13000 catch traffic first (VPN wins)
-+		// When VPN off: Tailscale catches traffic as fallback
-+		{
-+			Priority: 7801, // 5200 + 7801 = 13001
-+			Invert:   true,
-+			Mark:     tsconst.LinuxBypassMarkNum,
-+			Mask:     tsconst.LinuxFwmarkMaskNum,
-+			Table:    tailscaleRouteTable.Num,
-+		},
-+	}
-+
-+	// Add exit node rule: route traffic FROM Tailscale network to internet
-+	// using the current default network's routing table
-+	if table := detectAndroidDefaultTable(); table > 0 {
-+		// Traffic from tailscale0 is marked with LinuxSubnetRouteMark in ts-forward
-+		rules = append(rules, netlink.Rule{
-+			Priority: 7801,                            // 5200 + 7801 = 13001
-+			Mark:     tsconst.LinuxSubnetRouteMarkNum, // 0x8000000
-+			Mask:     tsconst.LinuxFwmarkMaskNum,
-+			Table:    table,
-+		})
-+	}
-+
-+	return rules
-+}
-+
- // ipRules returns the appropriate list of ip rules to be used by Tailscale. See
- // comments on baseIPRules and ubntIPRules for more details.
- func ipRules() []netlink.Rule {
- 	if getDistroFunc() == distro.UBNT {
- 		return ubntIPRules
-+	} else if runtime.GOOS == "android" {
-+		return getAndroidIPRules()
+@@ -1507,6 +1548,9 @@
+ 		return nil
  	}
- 	return baseIPRules
- }
+ 
++	if runtime.GOOS == "android" {
++		return r.justAddIPRules()
++	}
+ 	// Clear out old rules. After that, any error adding a rule is fatal,
+ 	// because there should be no reason we add a duplicate.
+ 	if err := r.delIPRules(); err != nil {
+@@ -1660,6 +1704,13 @@
+ 	if !r.ipRuleAvailable {
+ 		return nil
+ 	}
++	if runtime.GOOS == "android" {
++		var result error
++		for _, family := range r.addrFamilies() {
++			result = errors.Join(result, r.android.sync(family.netlinkInt(), r.ipPolicyPrefBase, false))
++		}
++		return result
++	}
+ 	if r.useIPCommand() {
+ 		return r.addIPRulesWithIPCommand()
+ 	}
+@@ -1736,6 +1787,13 @@
+ func (r *linuxRouter) delIPRules() error {
+ 	if !r.ipRuleAvailable {
+ 		return nil
++	}
++	if runtime.GOOS == "android" {
++		var result error
++		for _, family := range r.addrFamilies() {
++			result = errors.Join(result, r.android.sync(family.netlinkInt(), r.ipPolicyPrefBase, true))
++		}
++		return result
+ 	}
+ 	if r.useIPCommand() {
+ 		return r.delIPRulesWithIPCommand()

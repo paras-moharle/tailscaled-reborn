@@ -1,7 +1,7 @@
 id=paras-tailscaled
 name=Tailscaled Reborn
-version=v1.0.39
-versionCode=01000039
+version=v2.0.0
+versionCode=02000000
 author=paras-moharle
-description=Runs the Tailscale daemon on a rooted phone, with an app for sending files and a desktop integration.
+description=Rooted Tailscale with independent CLI and optional TailBridge.
 updateJson=https://raw.githubusercontent.com/paras-moharle/tailscaled-reborn/main/update.json

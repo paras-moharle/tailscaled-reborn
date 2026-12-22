@@ -1,3 +1,63 @@
+# Changelog
+
+[Project home](README.md) · [Handbooks](docs/README.md) · [Upgrade instructions](docs/install.md#if-a-module-is-already-installed)
+
+## 2.0.0 — Unreleased
+
+TailBridge now manages file transfers, remote folders and network settings in one Android app. The rooted service maintains the Tailscale connection and receives files even if you skip the app.
+
+On install and upgrade, use Volume Up to install or update TailBridge and Volume Down to leave the app untouched. The installer remembers your choice.
+
+### Taildrop
+
+- Send photos, videos, documents, ZIP folders and UTF-8 text files to eligible devices. A dedicated Android sharing screen lets you confirm recipients before sending.
+- Follow a batch by recipient and file. Review progress, cancellation and uncertain outcomes before deciding whether to retry.
+- Open received files in the default viewer or select **Open with**. Distinguish a duplicate’s saved name from its original name. Removing an entry from history leaves the file in place.
+- Restore access to the receiving directory without changing where the service saves incoming files. File deletion requires confirmation.
+
+[Send a file and find it on the other device](docs/guides/taildrop/README.md)
+
+### Taildrive
+
+- Browse shared computer folders in list or grid view, search, sort and select multiple files for download.
+- Open a remote file in a compatible Android viewer. Android Files access stays read-only. TailBridge can request new folders and guarded uploads where permitted.
+- Follow the illustrated setup guide offline. It covers device addresses, access rules, computer-specific sharing and the first file check.
+
+[Set up a read-only share](docs/guides/taildrive/README.md)
+
+### Network and service management
+
+- Manage profiles, custom control servers, incoming connections, exit nodes, routes and DNS. Review phone-level DNS preferences separately from network-wide administration.
+- Check service health and control the connection from Termux. The companion remains optional.
+- Inspect eligibility for authenticated ADB sessions and turn off access when finished.
+
+### Reliability and performance
+
+- Stream file contents using bounded buffers. Check the source revision during remote operations and report interruptions rather than silently retrying uncertain deliveries.
+- Preserve separate outcomes for each recipient. Sender acceptance alone cannot confirm that the recipient opened or saved a file.
+- Pass the file type to Android so the chooser lists compatible apps for remote files.
+
+### Security and updates
+
+- Validate engine identity, signed metadata and state compatibility before activation. Support rollback to eligible retained engines.
+- Keep Android Files read-only and bind Drive access to the selected account. Verify received contents before opening, sharing or deleting a local file.
+
+### Upgrade notes
+
+This release requires rooted ARM64 Android. Finish transfers before updating.
+
+- **Upgrading from 1.x** — Disable Reborn and reboot first. Install over the disabled module, enable it and reboot again. Removing the old module can erase enrollment.
+- **Updating a current installation** — Leave Reborn enabled, install the compatible ZIP directly and reboot once.
+- **Replacing the legacy companion** — TailBridge now uses `com.tailbridge`. Keep the old app until you verify the new one. Reauthorize folder access and notifications as needed. Android stores each app’s private data separately.
+
+Read the [migration guide](docs/install.md#upgrade-from-v1) before updating. Desktop integrations, the Web Client and the manual netfilter override have been retired.
+
+### Availability
+
+The [current stable release](https://github.com/paras-moharle/tailscaled-reborn/releases/latest) remains available. Signed packages for this version are pending upgrade testing and verification of the engine update channel.
+
+---
+
 ## v1.0.39  2026-11-12
 
 - **The tailnet key is now sealed, not merely private.** The DNS tab used to

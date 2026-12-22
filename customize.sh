@@ -1,126 +1,5 @@
 #!/system/bin/sh
 
-# DEBUG=1
-[ -n "${DEBUG:-}" ] && {
-	PS4="+ \${0##*/}:\${LINENO}: "
-	set -e
-	set -u
-	set -x
-	set
-} || true
-
-# GitHub download helpers.
-#
-# These deliberately do NOT use api.github.com. The unauthenticated API allows
-# only 60 requests/hour per IP, and module installs are exactly when that limit
-# is most likely to be exhausted (everyone installing from the same CGNAT
-# range). /releases/latest/download/<asset> is a plain 302 redirect with no
-# rate limit.
-GH_LATEST="https://github.com"
-
-# The feed.
-#
-# It is a file in the repository, and it names the release the binaries are
-# in. That release is a pre-release, and GitHub's /releases/latest/ never
-# points at a pre-release: it points at the newest module zip instead,
-# where the binaries are not. So the tag in the feed has to be used, and
-# "latest" cannot.
-#
-# Asking for /releases/latest/download/latest.json fails for the same
-# reason, which is why the feed is read from the repository itself.
-GH_RAW="https://raw.githubusercontent.com"
-
-# fetch_feed <repo> — the feed, as text.
-#
-# It is fetched once and kept. The version, the tag and the asset name all
-# come out of it, and asking for it three times meant three chances for a
-# hiccup on a small file to stop the install. A hiccup is worth a retry,
-# but not three chances at it.
-FEED_JSON=""
-fetch_feed() {
-	_REPO="$1"
-	if [ -n "$FEED_JSON" ]; then
-		printf '%s' "$FEED_JSON"
-		return 0
-	fi
-	_i=0
-	while [ $_i -lt 3 ]; do
-		FEED_JSON="$(busybox wget --no-check-certificate --timeout=20 -qO- \
-			"${GH_RAW}/${_REPO}/main/tailscale-latest.json" 2>/dev/null)"
-		[ -n "$FEED_JSON" ] && break
-		_i=$((_i + 1))
-		sleep 2
-	done
-	printf '%s' "$FEED_JSON"
-}
-
-# fetch_latest_version <repo> — newest published Android build version.
-fetch_latest_version() {
-	_REPO="$1"
-	fetch_feed "$_REPO" |
-		grep -oE '"version"[[:space:]]*:[[:space:]]*"[^"]+"' |
-		cut -d'"' -f4 |
-		head -1
-}
-
-# fetch_bin_tag <repo> — the release the binaries are in.
-fetch_bin_tag() {
-	_REPO="$1"
-	fetch_feed "$_REPO" |
-		grep -oE '"tag"[[:space:]]*:[[:space:]]*"[^"]+"' |
-		cut -d'"' -f4 |
-		head -1
-}
-
-# fetch_asset_name <repo> <arch> — the name of the asset for an arch.
-fetch_asset_name() {
-	_REPO="$1"
-	_ARCH="$2"
-	fetch_feed "$_REPO" |
-		tr '{}[],' '\n\n\n\n' |
-		grep -E "\"$_ARCH\"[[:space:]]*:" |
-		head -1 |
-		sed 's/.*:[[:space:]]*"//; s/".*//'
-}
-
-# gh_download <repo> <filename> [tag] — fetch a named asset.
-#
-# The tag is the release the asset is in. Without it the asset is looked
-# for in the newest release, which is right for a repository that does not
-# use pre-releases and wrong for one that does.
-gh_download() {
-	_REPO="$1"
-	_FILENAME="$2"
-	_TAG="${3:-}"
-	if [ -n "$_TAG" ]; then
-		_URL="${GH_LATEST}/${_REPO}/releases/download/${_TAG}/${_FILENAME}"
-	else
-		_URL="${GH_LATEST}/${_REPO}/releases/latest/download/${_FILENAME}"
-	fi
-	ui_print "- Downloading $_FILENAME..."
-	# Twice, because a binary that is a few megabytes over a phone's
-	# network is worth a second try before giving up on the install.
-	_ok=0
-	_i=0
-	while [ $_i -lt 2 ]; do
-		if busybox wget --no-check-certificate --timeout=100 -qO "$TMPDIR/$_FILENAME" "$_URL"; then
-			_ok=1
-			break
-		fi
-		_i=$((_i + 1))
-		sleep 3
-	done
-	if [ "$_ok" != "1" ]; then
-		ui_print "! Download failed: $_URL"
-		return 1
-	fi
-	if [ ! -s "$TMPDIR/$_FILENAME" ]; then
-		ui_print "! Downloaded file was empty: $_URL"
-		return 1
-	fi
-	FILENAME="$_FILENAME"
-}
-
 # shellcheck disable=SC2034
 SKIPUNZIP=1
 # shellcheck disable=SC2034
@@ -135,142 +14,467 @@ elif [ "$KSU" = true ] && [ "$KSU_VER_CODE" -lt 10670 ]; then
 fi
 
 SERVICE_DIR="/data/adb/service.d"
-
-  # Release repo that hosts the Android tailscaled builds.
-  #
-  # These are built from upstream Tailscale with the Android port applied
-  # (see builder/ in this repo), so a fresh install gets a current binary
-  # instead of whatever the upstream module happened to bundle when it was
-  # released.
-  #
-  # They used to be published in a second repository, paras-moharle/
-  # tailscale-android-cli, which has been archived: this repository's own
-  # workflow builds them now, and publishes them here as a pre-release.
-  # The old name 404s, which is what stopped the small zip from installing.
-  #
-  # The on-device updater reads tailscale-latest.json, whose "repo" field
-  # names this repository, so the installer and the updater fetch the same
-  # byte-identical binary.
-
-TS_BIN_REPO="paras-moharle/tailscaled-reborn"
+KSU_SERVICE_DIR="/data/adb/ksu/service.d"
 
 TS_DIR="/data/adb/tailscale"
 TS_BIN_DIR="$TS_DIR/bin"
 TS_SCRIPTS_DIR="$TS_DIR/scripts"
 
-case $ARCH in
-arm) F_ARCH="armv7a" ;;
-arm64) F_ARCH="aarch64" ;;
-*)
-	ui_print "Unsupported architecture: $ARCH"
-	abort
-	;;
-esac
-ui_print "- Detected architecture: $ARCH"
+# Bootstrap trust is the installed module ZIP. No release feed or downloaded
+# checksum is accepted as authority for an executable.
+verified() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -s "$1" ] || return 1
+    case "$2" in ''|*[!0-9a-f]*) return 1 ;; esac
+    [ "${#2}" = 64 ] || return 1
+    actual=$(sha256sum "$1") || return 1
+    [ "${actual%% *}" = "$2" ]
+}
 
-if [ -d "$TS_DIR" ]; then
-	[ -f "$TS_DIR/tmp/tailscaled.state" ] && mv -f "$TS_DIR/tmp/tailscaled.state" "$TS_DIR/tailscaled.state"
-	ui_print "- Backup old files"
-	PROP_FILE="$(echo "$MODPATH" | sed 's/_update//')/module.prop"
-	[ ! -f "$PROP_FILE" ] && PROP_FILE="$MODPATH/module.prop"
-	versionCode=$(grep '^versionCode=' "$PROP_FILE" | cut -d= -f2)
-	# shellcheck disable=SC2154
-	rm -rf "$TS_DIR/backups/$versionCode/" && mkdir -p "$TS_DIR/backups/$versionCode/"
-	# Everything a new version replaces is set aside, so a flash does not
-	# leave a half-written file behind. State that belongs to the user is
-	# not replaced: it survives the flash in place.
-	for p in "$TS_DIR"/*; do
-		case "$(basename "$p")" in
-		ssh | certs | backups | tailscaled.state) ;;
-		*)
-			mv -f -- "$p" "$TS_DIR/backups/$versionCode/"
-			;;
-		esac
-	done
+arm64_elf() {
+    [ "$(od -An -tx1 -N6 "$1" | tr -d '[:space:]')" = 7f454c460201 ] &&
+    [ "$(od -An -tx1 -j18 -N2 "$1" | tr -d '[:space:]')" = b700 ]
+}
+
+fetch_pinned() {
+    attempt=0
+    while [ "$attempt" -lt 2 ]; do
+        attempt=$((attempt + 1))
+        tmp="$2.part.$attempt"
+        if command -v curl >/dev/null 2>&1; then
+            timeout 130 curl -q --proto '=https' --proto-redir '=https' --connect-timeout 12 \
+                --max-time 120 --max-filesize 50331648 -fsSL "$1" -o "$tmp" 2>/dev/null || continue
+        else
+            if [ ! -x /system/bin/app_process ] || [ ! -s "$work/fetch.zip" ]; then
+                ui_print "! HTTPS downloader unavailable. Install the verified full offline ZIP."
+                return 1
+            fi
+            CLASSPATH="$work/fetch.zip" timeout 130 /system/bin/app_process /system/bin \
+                com.paras.tailbridge.AssetFetch "$1" "$tmp" >/dev/null 2>&1 || continue
+        fi
+        verified "$tmp" "$3" || return 1
+        mv "$tmp" "$2" && return 0
+    done
+    return 1
+}
+
+stage_inputs() {
+    stage_step=directories
+    mkdir "$work/bin" "$work/scripts" || return 1
+    stage_step=companion
+    unzip -p "$ZIPFILE" app/TailBridge.apk > "$work/TailBridge.apk" || return 1
+    [ -s "$work/TailBridge.apk" ] && chmod 0444 "$work/TailBridge.apk" || return 1
+    stage_step=scripts
+    unzip -p "$ZIPFILE" tailscale/settings.sh > "$work/settings.sh" || return 1
+    unzip -qqjo "$ZIPFILE" 'tailscale/scripts/*' -d "$work/scripts" || return 1
+    for part in settings.sh scripts/ownership.sh scripts/reborn scripts/start.sh scripts/keepalive.sh \
+        scripts/tailscaled.service scripts/tailscaled.api scripts/tailscaled.receive scripts/tailscaled.update scripts/tailscaled.inotify; do
+        stage_step="$part"
+        [ -s "$work/$part" ] && [ ! -L "$work/$part" ] && sh -n "$work/$part" || return 1
+    done
+    stage_step=jq
+    unzip -p "$ZIPFILE" tailscale/bin/jq-arm64 > "$work/bin/jq" || return 1
+    stage_step=variant
+    variant=$(unzip -p "$ZIPFILE" tailscale/variant) || return 1
+    case "$variant" in
+    full)
+        stage_step=offline-hashes
+        unzip -p "$ZIPFILE" tailscale/offline.sha256 > "$work/hashes" || return 1
+        [ "$(wc -l < "$work/hashes")" -eq 2 ] || return 1
+        binary=$(sed -n 1p "$work/hashes")
+        jq_hash=$(sed -n 2p "$work/hashes")
+        stage_step=offline-engine
+        unzip -p "$ZIPFILE" tailscale/bin/tailscaled-arm64 > "$work/bin/tailscaled" || return 1
+        ;;
+    slim)
+        stage_step=slim-transport
+        unzip -p "$ZIPFILE" tailscale/fetch.zip > "$work/fetch.zip" &&
+            chmod 0444 "$work/fetch.zip" || return 1
+        unzip -p "$ZIPFILE" tailscale/inventory > "$work/inventory" || return 1
+        [ "$(wc -l < "$work/inventory")" -eq 1 ] || return 1
+        IFS=' ' read -r version archive binary jq_hash extra < "$work/inventory" || return 1
+        [ -z "$extra" ] && printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || return 1
+        if [ "$archive" = raw ]; then
+            printf '%s\n' "$binary" | grep -Eq '^[0-9a-f]{64}$' || return 1
+            fetch_pinned "https://github.com/paras-moharle/tailscaled-reborn/releases/download/engine-$binary/tailscaled-arm64" "$work/bin/tailscaled" "$binary" || return 1
+        else
+            fetch_pinned "https://github.com/paras-moharle/tailscaled-reborn/releases/download/v$version-android/tailscale_${version}_arm64.tgz" "$work/daemon.tgz" "$archive" || return 1
+            tar -xOzf "$work/daemon.tgz" tailscaled > "$work/bin/tailscaled" || return 1
+        fi
+        ;;
+    *) return 1 ;;
+    esac
+    stage_step=engine-integrity
+    verified "$work/bin/tailscaled" "$binary" && arm64_elf "$work/bin/tailscaled" || return 1
+    stage_step=jq-integrity
+    verified "$work/bin/jq" "$jq_hash" && arm64_elf "$work/bin/jq" || return 1
+    stage_step=permissions
+    chmod 0755 "$work/bin/tailscaled" "$work/bin/jq" || return 1
+    stage_step=controller
+    ln "$work/bin/tailscaled" "$work/bin/reborn-controller" || return 1
+    printf '%s\n' "$binary" > "$work/bin/controller.sha256" || return 1
+    # BusyBox unzip can succeed with zero bytes for a missing member.
+    # Pin the expected channel in the installer as well as the archive.
+    stage_step=channel
+    expected_channel=local
+    channel=$(unzip -p "$ZIPFILE" tailscale/channel) || return 1
+    [ "$channel" = "$expected_channel" ] || return 1
+    if [ "$channel" = signed ]; then
+        stage_step=bootstrap
+        unzip -p "$ZIPFILE" tailscale/bootstrap.json > "$work/bin/bootstrap.json" &&
+            [ -s "$work/bin/bootstrap.json" ] || return 1
+    fi
+    return 0
+}
+
+APP_PACKAGE=com.tailbridge
+# Selection precedes all runtime locks. Never wait for input during a transfer freeze.
+choose_companion() {
+    install_app=yes
+    [ ! -f "$TS_DIR/.skip-tailbridge" ] || install_app=no
+    ui_print "- TailBridge app (optional)"
+    ui_print "  Volume UP = install or update. Volume DOWN = skip."
+    ui_print "  Skipping leaves any installed app untouched."
+    ui_print "  12 seconds. Default install app: $install_app"
+    # Consume only key-down volume events. Never log input events.
+    key=$(timeout 12 getevent -ql 2>/dev/null | awk '
+        NF>=3 && $(NF-2)=="EV_KEY" && $NF=="DOWN" &&
+        ($(NF-1)=="KEY_VOLUMEUP" || $(NF-1)=="KEY_VOLUMEDOWN") {print $(NF-1); exit}
+        NF>=3 && $(NF-2)=="0001" && $NF=="00000001" {
+            if ($(NF-1)=="0073") {print "KEY_VOLUMEUP"; exit}
+            if ($(NF-1)=="0072") {print "KEY_VOLUMEDOWN"; exit}
+        }
+    ') || key=""
+    case "$key" in
+        KEY_VOLUMEUP) install_app=yes ;;
+        KEY_VOLUMEDOWN) install_app=no ;;
+        *) ui_print "- No volume choice received. Using default." ;;
+    esac
+    ui_print "- Install TailBridge: $install_app"
+}
+
+# A managed seed can be running before the first engine journal exists.
+# Never select a different controller or cross the local/signed trust boundary.
+refresh_eligible() {
+    upgrade_reason="Historical or interrupted installation"
+    [ ! -L "$TS_DIR/generations" ] && [ ! -L "$TS_DIR/bin" ] && [ ! -L "$TS_DIR/scripts" ] || return 1
+    refresh_scripts=no
+    [ ! -e "$TS_DIR/.install-pending" ] && [ ! -L "$TS_DIR/.install-pending" ] &&
+        [ ! -e "$TS_DIR/tmp/tailscaled.state" ] && [ ! -L "$TS_DIR/tmp" ] &&
+        [ ! -L "$TS_DIR/generations/state.json" ] &&
+        [ ! -L "$TS_DIR/bin/install-boot" ] &&
+        { [ -f "$TS_DIR/generations/state.json" ] || [ -s "$TS_DIR/bin/install-boot" ]; } || return 1
+    upgrade_reason="Trust bootstrap differs"
+    if [ "$channel" = local ]; then
+        [ ! -e "$TS_DIR/bin/bootstrap.json" ] && [ ! -L "$TS_DIR/bin/bootstrap.json" ] || return 1
+    fi
+    for file in "$work"/bin/*; do
+        file=${file#"$work"/}
+        # The active daemon may already be newer than the module seed.
+        # Its journal and live digest are independently verified under lock below.
+        if [ "$file" = bin/tailscaled ] && [ -f "$TS_DIR/generations/state.json" ]; then continue; fi
+        upgrade_reason="Runtime component differs ($file)"
+        [ -f "$TS_DIR/$file" ] && [ ! -L "$TS_DIR/$file" ] &&
+            cmp -s "$work/$file" "$TS_DIR/$file" || return 1
+    done
+    for file in "$work"/settings.sh "$work"/scripts/*; do
+        file=${file#"$work"/}
+        upgrade_reason="Missing or linked runtime component ($file)"
+        [ -f "$TS_DIR/$file" ] && [ ! -L "$TS_DIR/$file" ] || return 1
+        [ "$file" = scripts/tailscaled.receive ] ||
+            cmp -s "$work/$file" "$TS_DIR/$file" || refresh_scripts=yes
+    done
+}
+
+stage_scripts() {
+    candidate="$MODPATH/runtime.next"
+    mkdir "$candidate" "$candidate/scripts" || return 1
+    for src in "$work"/settings.sh "$work"/scripts/*; do
+        rel=${src#"$work"/}
+        cp "$src" "$candidate/$rel" && cmp -s "$src" "$candidate/$rel" || return 1
+    done
+    (cd "$candidate" && sha256sum settings.sh scripts/*) > "$MODPATH/runtime.sha256" &&
+        cat /proc/sys/kernel/random/boot_id > "$MODPATH/runtime.boot" &&
+        [ -s "$MODPATH/runtime.boot" ] && [ -s "$MODPATH/runtime.sha256" ]
+}
+
+[ "$ARCH" = arm64 ] || abort "Only ARM64 module builds are available."
+[ ! -L "$TS_DIR" ] || abort "Linked installation path"
+mkdir -p "$TS_DIR" || abort "Cannot prepare private storage."
+[ ! -e "$TS_DIR/.service-swap" ] && [ ! -L "$TS_DIR/.service-swap" ] || abort "Service activation interrupted. Boot the last promoted module to recover before retrying."
+work=$(mktemp -d "$TS_DIR/.install.XXXXXXXX") || abort "Cannot stage installation."
+if ! stage_inputs; then
+    rm -rf "$work"
+    abort "Module input check failed ($stage_step). Existing runtime retained. Check ZIP checksum and free space."
+fi
+ui_print "- Verified ARM64 module inputs."
+# Decide before the prompt without holding any locks. Recheck under locks.
+if [ -d "$TS_DIR/bin" ] && ! refresh_eligible; then
+    ui_print "- $upgrade_reason. Checking whether migration is safe."
+    if [ ! -L "$TS_DIR/supervisor.lock" ] && [ ! -L "$TS_DIR/receiver.lock" ]; then
+        (exec 6>>"$TS_DIR/supervisor.lock" 7>>"$TS_DIR/receiver.lock"
+         flock -n 1 >&6 && flock -n 1 >&7) ||
+            abort "$upgrade_reason. Active service requires migration. Disable Reborn, reboot and retry without uninstalling."
+    fi
+fi
+choose_companion
+if [ "$install_app" = yes ]; then
+    ui_print "- Companion package: $APP_PACKAGE"
+    for legacy in com.paras.tailbridge com.paras.tailbridge.dev; do
+        if timeout 5 pm path --user 0 "$legacy" 2>/dev/null | grep -q '^package:'; then
+            ui_print "- $legacy is a separate app. Its data will stay there. Verify the new app before retiring it."
+        fi
+    done
+fi
+for entry in update.lock lifecycle.lock transfer.lock receive-sweep.lock supervisor.lock receiver.lock generations bin scripts app settings.sh; do
+    [ ! -L "$TS_DIR/$entry" ] || abort "Linked runtime path"
+done
+exec 8>>"$TS_DIR/update.lock" 9>>"$TS_DIR/lifecycle.lock"
+flock -n 1 >&8 && flock -n 1 >&9 || abort "Runtime busy or flock unavailable"
+exec 4>>"$TS_DIR/transfer.lock" 5>>"$TS_DIR/receive-sweep.lock" 6>>"$TS_DIR/supervisor.lock" 7>>"$TS_DIR/receiver.lock"
+flock -n 1 >&4 || abort "File transfer active. Wait until transfers finish and retry."
+flock -n 1 >&5 || abort "Inbox check active. Retry in a moment."
+refresh=no
+if refresh_eligible; then
+    refresh=yes
+    if [ "$refresh_scripts" = yes ]; then
+        ui_print "- Compatible runtime. Service changes will activate after reboot."
+    else
+        ui_print "- Same controller and service scripts. Keeping the running engine."
+    fi
+else
+    flock -n 1 >&6 && flock -n 1 >&7 ||
+        abort "$upgrade_reason. Active service cannot be replaced live. Disable Reborn, reboot and retry without uninstalling."
+    if [ ! -d "$TS_DIR/bin" ]; then
+        ui_print "- Preparing a new installation or restoring a retained installation."
+    else
+        ui_print "- $upgrade_reason. Checking stopped installation."
+    fi
+    # Old installations may not participate in any of the current locks.
+    check_processes() {
+        while read -r pid command args; do
+            case "$command $args" in
+                tailscaled\ *|*/tailscaled\ *|*tailscaled.receive*|*tailscaled.update*|*keepalive.sh*|*reborn-controller*|*tailscaled.inotify*|*tailscaled.service*)
+                    return 1 ;;
+            esac
+        done
+    }
+    processes=$(/system/bin/ps -A -o PID,NAME,ARGS) || abort "Cannot inspect historical services"
+    printf '%s\n' "$processes" | grep -q '^[[:space:]]*[0-9]' &&
+        printf '%s\n' "$processes" | check_processes || abort "Historical service active or unknown. Stop it before retrying."
+    unset processes
+fi
+cat /proc/sys/kernel/random/boot_id > "$work/bin/install-boot" || abort "Boot identity unavailable"
+[ -s "$work/bin/install-boot" ] || abort "Missing boot identity"
+# Historical boot registrations. Only exact shipped bytes are module-owned.
+# The name alone cannot distinguish a user-created script. An inactive unknown
+# file may remain in place. Conflicting executable files require owner review.
+legacy_boot() {
+    boot_path="$1/tailscaled_service.sh"
+    [ ! -L "$1" ] && [ ! -L "$boot_path" ] || return 1
+    [ -e "$boot_path" ] || return 0
+    [ -f "$boot_path" ] || return 1
+    boot_digest=$(sha256sum "$boot_path") || return 1
+    case "${boot_digest%% *}" in
+        # service.sh from e85c866, 8e1d6bb and dace17d respectively.
+        53c15e2c23d21a1bbec602786f12c46e55a8bd6895442eee0e716402717714c7|\
+        1bdc9999d20ad2f752c636919e271e601f6010f18beaf3987baafdf8a1a552f0|\
+        933d282aa8c289fa41df61fcd1e1a97e78dcfbab22ec23c8549e7486c8f3bf5e)
+            [ "$3" = inspect ] && return 0
+            mv "$boot_path" "$backup/$2" || return 1 ;;
+        *) [ ! -x "$boot_path" ] || return 1 ;;
+    esac
+}
+
+restore_boot() {
+    [ -f "$old/$2" ] || return 0
+    [ ! -L "$old/$2" ] && [ ! -L "$1" ] &&
+        [ ! -e "$1/tailscaled_service.sh" ] && [ ! -L "$1/tailscaled_service.sh" ] &&
+        mv "$old/$2" "$1/tailscaled_service.sh"
+}
+
+# Installation journal. Only the installer writes these paths under both locks.
+pending="$TS_DIR/.install-pending"
+restore_install() {
+    [ ! -L "$pending" ] && [ ! -L "$TS_DIR/backups" ] || return 1
+    [ -e "$pending" ] || return 0
+    [ -f "$pending" ] && IFS= read -r name < "$pending" || return 1
+    case "$name" in install.????????) ;; *) return 1 ;; esac
+    case "$name" in *[!a-zA-Z0-9.]* ) return 1 ;; esac
+    old="$TS_DIR/backups/$name"
+    [ -d "$old" ] && [ ! -L "$old" ] || return 1
+    for part in bin scripts settings.sh app; do
+        [ ! -L "$old/$part" ] && [ ! -L "$TS_DIR/$part" ] || return 1
+        if [ -e "$old/$part" ] || [ -f "$old/absent-$part" ]; then
+            if [ -e "$TS_DIR/$part" ]; then
+                [ ! -e "$old/rejected-$part" ] &&
+                    mv "$TS_DIR/$part" "$old/rejected-$part" || return 1
+            fi
+            if [ -e "$old/$part" ]; then
+                mv "$old/$part" "$TS_DIR/$part" || return 1
+            fi
+        fi
+    done
+    if [ -e "$old/general-boot" ]; then restore_boot "$SERVICE_DIR" general-boot || return 1; fi
+    if [ -e "$old/ksu-boot" ]; then restore_boot "$KSU_SERVICE_DIR" ksu-boot || return 1; fi
+    rm "$pending"
+}
+install_failed() {
+    restore_install || abort "Recovery incomplete. Preserve backups and retry the verified module."
+    abort "Activation failed. Prior runtime restored."
+}
+restore_install || abort "Cannot recover interrupted installation"
+[ ! -L "$TS_DIR/generations/state.json" ] || abort "Linked generation journal"
+if [ -f "$TS_DIR/generations/state.json" ]; then
+    # A module refresh never resets a newer committed daemon to the seed.
+    active=$("$work/bin/jq" -er 'select(.Pending=="") | .Active' "$TS_DIR/generations/state.json") ||
+        abort "Recover the pending daemon update before installing"
+    case "$active" in ''|*[!0-9a-f]*) abort "Invalid generation identifier" ;; esac
+    [ "${#active}" = 64 ] || abort "Invalid generation length"
+    [ "${refresh:-no}" = yes ] || verified "$work/bin/tailscaled" "$active" ||
+        abort "Retained generation differs from this build. Preserve it and qualify an explicit transition."
+    generation="$TS_DIR/generations/$active"
+    verified "$generation" "$active" || abort "Committed generation unavailable"
+    # Removal retires the bin directory and retains committed generations.
+    # An existing live tree must still agree with its journal.
+    if [ -e "$TS_DIR/bin" ]; then
+        verified "$TS_DIR/bin/tailscaled" "$active" || abort "Active generation mismatch"
+    fi
+    ln "$generation" "$work/live" && mv -f "$work/live" "$work/bin/tailscaled" ||
+        abort "Unable to preserve active generation"
+fi
+legacy_boot "$SERVICE_DIR" general-boot inspect && legacy_boot "$KSU_SERVICE_DIR" ksu-boot inspect ||
+    abort "Unrecognized or conflicting boot registration. Existing installation retained."
+mkdir -p "$SERVICE_DIR" "$MODPATH/system/bin/" || abort "Unable to prepare module"
+unzip -qqo "$ZIPFILE" -x 'META-INF/*' 'tailscale/*' -d "$MODPATH" || abort "Cannot extract module"
+
+if [ "$refresh" = yes ]; then
+    if [ "$refresh_scripts" = yes ]; then
+        stage_scripts || abort "Could not stage service files. Check free space and retry."
+    else
+        receiver_digest=$(sha256sum "$work/scripts/tailscaled.receive") || abort "Cannot hash receiver"
+        cp "$work/scripts/tailscaled.receive" "$MODPATH/receiver.next" &&
+            cmp -s "$work/scripts/tailscaled.receive" "$MODPATH/receiver.next" &&
+            chmod 0600 "$MODPATH/receiver.next" &&
+            printf '%s\n' "${receiver_digest%% *}" > "$MODPATH/receiver.sha256" || abort "Cannot stage receiver for reboot"
+    fi
 fi
 
-mkdir -p "$TS_BIN_DIR"
-unzip -qqjo "$ZIPFILE" "tailscale/bin/*-$ARCH" -d "$TS_BIN_DIR" 2>/dev/null || true
-for f in "$TS_BIN_DIR"/*-"$ARCH"; do
-	[ -f "$f" ] && mv "$f" "${f%-"$ARCH"}"
+# Classify state before writing a migrated preference. Never source old shell.
+layout=fresh
+for entry in tmp/tailscaled.state tailscaled.state update-policy.json .skip-tailbridge generations/state.json; do
+    path="$TS_DIR/$entry"
+    [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -f "$path" ]; } ||
+        abort "Unsupported state layout. Preserve installation for recovery."
+done
+[ ! -L "$TS_DIR/tmp" ] || abort "Linked state directory"
+if [ -f "$TS_DIR/tmp/tailscaled.state" ]; then
+    [ ! -f "$TS_DIR/tailscaled.state" ] || abort "Two enrollment stores found. Review before migrating."
+    layout=legacy
+elif [ -f "$TS_DIR/tailscaled.state" ]; then
+    layout=persistent
+fi
+if [ -f "$TS_DIR/generations/state.json" ]; then layout=managed; fi
+ui_print "- Preserving installation state ($layout)"
+# Preserve literal, bounded settings only. Never infer unattended installation.
+if [ "${refresh:-no}" != yes ] && [ ! -e "$TS_DIR/update-policy.json" ] && [ -f "$TS_DIR/settings.sh" ]; then
+    mode=notify
+    hours=24
+    if grep -Eq '^(export +)?TS_UPDATE_AUTO="?false"?[[:space:]]*$' "$TS_DIR/settings.sh"; then
+        mode=manual
+    fi
+    interval=$(sed -nE 's/^(export +)?TS_UPDATE_INTERVAL_HOURS="?([1-9][0-9]{0,2})"?[[:space:]]*$/\2/p' "$TS_DIR/settings.sh")
+    case "$interval" in
+        ''|*[!0-9]*) ;;
+        *) if [ "$interval" -ge 24 ] && [ "$interval" -le 168 ]; then hours=$interval; fi ;;
+    esac
+    if [ "$mode" = manual ] || [ "$hours" != 24 ]; then
+        printf '{"mode":"%s","hours":%s}\n' "$mode" "$hours" > "$work/manual-policy" &&
+            mv "$work/manual-policy" "$TS_DIR/update-policy.json" || abort "Cannot retain update preference"
+    fi
+fi
+# Keep enrollment, queues, preferences, process ownership and prior backups in
+# place. Never construct a cleanup path from version data in module.prop.
+[ ! -L "$TS_DIR" ] || abort "Unexpected linked module directory"
+if [ -d "$TS_DIR" ]; then
+    [ ! -L "$TS_DIR/tmp" ] && [ ! -L "$TS_DIR/tmp/tailscaled.state" ] &&
+        [ ! -L "$TS_DIR/tailscaled.state" ] || abort "Cannot establish enrollment location"
+    if [ -f "$TS_DIR/tmp/tailscaled.state" ] && [ ! -e "$TS_DIR/tailscaled.state" ] &&
+       [ ! -L "$TS_DIR/tailscaled.state" ] && [ ! -L "$TS_DIR/tmp/tailscaled.state" ]; then
+        mv -n "$TS_DIR/tmp/tailscaled.state" "$TS_DIR/tailscaled.state" &&
+            [ ! -e "$TS_DIR/tmp/tailscaled.state" ] && [ -f "$TS_DIR/tailscaled.state" ] ||
+            abort "State migration failed"
+    fi
+    [ ! -L "$TS_DIR/backups" ] || abort "Unexpected linked backup directory"
+    mkdir -p "$TS_DIR/backups" || abort "Backup directory unavailable"
+    if [ "${refresh:-no}" = yes ]; then
+        # App-only changes must never leave the active service blocked by
+        # an interrupted runtime installation. Only move the prepared APK.
+        if [ "${install_app:-yes}" = yes ]; then
+            mkdir -p "$TS_DIR/app" || abort "Cannot prepare companion directory"
+            for marker in TailBridge.apk replacement-pending replacement-accepted; do
+                target="$TS_DIR/app/$marker"
+                [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } ||
+                    abort "Unexpected companion storage layout"
+            done
+            if [ -e "$TS_DIR/app/replacement-pending" ]; then
+                backup=$(mktemp -d "$TS_DIR/backups/install.XXXXXXXX") || abort "Cannot save previous status"
+                mkdir "$backup/app" && : > "$backup/app/replacement-pending" || abort "Cannot record interrupted replacement"
+            fi
+            : > "$TS_DIR/app/replacement-pending" &&
+                rm -f "$TS_DIR/app/replacement-accepted" &&
+                mv -f "$work/TailBridge.apk" "$TS_DIR/app/TailBridge.apk" ||
+                abort "Cannot stage companion. Retry the same ZIP."
+        fi
+    else
+        backup=$(mktemp -d "$TS_DIR/backups/install.XXXXXXXX") || abort "Cannot stage backup"
+        printf '%s\n' "${backup##*/}" > "$work/pending" &&
+            mv "$work/pending" "$pending" || abort "Cannot journal installation"
+        for part in bin scripts settings.sh app; do
+            [ ! -L "$TS_DIR/$part" ] || abort "Unexpected linked runtime"
+            if [ ! -e "$TS_DIR/$part" ]; then
+                : > "$backup/absent-$part" || install_failed
+                continue
+            fi
+            mv "$TS_DIR/$part" "$backup/" || install_failed
+        done
+    fi
+fi
+
+ui_print "- Preparing the selected components..."
+for part in bin scripts settings.sh; do
+    [ "${refresh:-no}" != yes ] || break
+    mv "$work/$part" "$TS_DIR/$part" || install_failed
+done
+# Keep the same staged APK through the runtime commit. An interruption before
+# commit restores app/ with the runtime. Afterwards PM may have committed even
+# if its caller never observed success, so never infer failure or uninstall.
+if [ -z "${install_app:-}" ]; then
+    install_app=yes
+    [ ! -f "$TS_DIR/.skip-tailbridge" ] || install_app=no
+fi
+if [ "$install_app" = yes ] && [ "${refresh:-no}" != yes ]; then
+    mkdir "$TS_DIR/app" &&
+        mv "$work/TailBridge.apk" "$TS_DIR/app/TailBridge.apk" &&
+        : > "$TS_DIR/app/replacement-pending" || install_failed
+fi
+rm -rf "$work"
+
+if [ "$refresh" != yes ]; then
+    ln -sf "$TS_BIN_DIR/tailscaled" "$TS_BIN_DIR/tailscale" || install_failed
+fi
+for tool in tailscale tailscaled jq; do
+    ln -sf "$TS_BIN_DIR/$tool" "$MODPATH/system/bin/" || abort "Unable to link CLI"
 done
 
-[ -f "$TS_BIN_DIR/tailscaled" ] || {
-	TS_LATEST_VER="$(fetch_latest_version "$TS_BIN_REPO")"
-	TS_BIN_TAG="$(fetch_bin_tag "$TS_BIN_REPO")"
-	TS_ASSET="$(fetch_asset_name "$TS_BIN_REPO" "$ARCH")"
-	if [ -z "$TS_LATEST_VER" ] || [ -z "$TS_ASSET" ]; then
-		ui_print "! Could not read the release feed for $TS_BIN_REPO"
-		ui_print "!   $GH_RAW/$TS_BIN_REPO/main/tailscale-latest.json"
-		ui_print "! Install the -full.zip instead if you are offline or rate limited."
-		abort "error: Unable to determine the latest tailscaled version."
-	fi
-	if [ -z "$TS_BIN_TAG" ]; then
-		ui_print "! The release feed does not say which release the binaries are"
-		ui_print "! in, and 'latest' cannot be used: they are in a pre-release."
-		abort "error: Unable to determine where the tailscaled binaries are."
-	fi
-	ui_print "- Latest published tailscaled: $TS_LATEST_VER (${TS_BIN_TAG})"
-	gh_download "$TS_BIN_REPO" "$TS_ASSET" "$TS_BIN_TAG" ||
-		abort "error: Unable to download tailscaled ${TS_LATEST_VER} (${ARCH})."
-	tar -xzf "$TMPDIR/$FILENAME" -C "$TS_BIN_DIR" || abort "error: Unable extract archive."
-	chmod 0755 "$TS_BIN_DIR/tailscaled"
-}
-
-# Fail early and loudly rather than shipping a module that cannot run: a binary
-# that does not execute here will not execute on the device either.
-if [ -f "$TS_BIN_DIR/tailscaled" ]; then
-	chmod 0755 "$TS_BIN_DIR/tailscaled"
-	if ! "$TS_BIN_DIR/tailscaled" --version >/dev/null 2>&1; then
-		ui_print "! Downloaded tailscaled will not run on this device."
-		ui_print "! Check that your kernel supports the required syscalls."
-		abort "error: unusable tailscaled binary."
-	fi
-	ui_print "- tailscaled: $("$TS_BIN_DIR/tailscaled" --version 2>/dev/null | head -1)"
-else
-	abort "error: tailscaled binary missing after download."
-fi
-
-[ -f "$TS_BIN_DIR/jq" ] || {
-	# jq is required by tailscaled.api and tailscaled.update.
-	# Upstream only publishes a working aarch64 build; the armv7a asset it
-	# lists 404s, so say so plainly instead of failing with a cryptic error.
-	if [ "$ARCH" = "arm" ]; then
-		ui_print "! jq has no working 32-bit ARM Android build upstream."
-		ui_print "! This module therefore supports arm64 devices only."
-		ui_print "! (32-bit Android is below 0.5% of active devices.)"
-		abort "error: unsupported architecture arm."
-	fi
-	# The asset is named for the architecture upstream publishes it for:
-	# aarch64 and armv7a, not arm64 and arm. Asking for the wrong name
-	# gives a 404 with nothing to say about it.
-	if [ "$ARCH" = "arm" ]; then
-		_JQ_ASSET="jq-armv7a-linux-androideabi"
-	else
-		_JQ_ASSET="jq-aarch64-linux-android"
-	fi
-	gh_download "theshoqanebi/jq-build-for-android" "$_JQ_ASSET" ||
-		abort "error: Unable to download jq."
-	mv -f "$TMPDIR/$FILENAME" "$TS_BIN_DIR/jq" || abort "error: Unable to move file."
-	chmod 0755 "$TS_BIN_DIR/jq"
-}
-
-ui_print "- Extracting files..."
-unzip -qqo "$ZIPFILE" -x 'META-INF/*' 'tailscale/*' -d "$MODPATH"
-
-mkdir -p "$TS_DIR" "$TS_SCRIPTS_DIR" "$SERVICE_DIR" "$MODPATH/system/bin/"
-unzip -qqjo "$ZIPFILE" 'tailscale/scripts/*' -d "$TS_SCRIPTS_DIR"
-unzip -qqjo "$ZIPFILE" 'tailscale/settings.sh' -d "$TS_DIR"
-
-ln -sf "$TS_BIN_DIR/tailscaled" "$TS_BIN_DIR/tailscale"
-ln -sf "$TS_BIN_DIR/"* "$MODPATH/system/bin/"
-
 ln -sf "$TS_SCRIPTS_DIR/tailscaled.service" "$MODPATH/system/bin/"
+ln -sf "$TS_SCRIPTS_DIR/reborn" "$MODPATH/system/bin/"
 ln -sf "$TS_SCRIPTS_DIR/tailscaled.update" "$MODPATH/system/bin/"
 
 ui_print "- Setting permissions"
+if [ "$refresh" != yes ]; then
 set_perm_recursive "$TS_BIN_DIR/" 0 0 0755 0755 "u:object_r:system_file:s0"
 set_perm_recursive "$TS_SCRIPTS_DIR/" 0 0 0755 0755 "u:object_r:system_file:s0"
+fi
 set_perm_recursive "$MODPATH/system/bin/" 0 0 0755 0755 "u:object_r:system_file:s0"
 set_perm "$MODPATH/service.sh" 0 0 0755 "u:object_r:system_file:s0"
 
@@ -300,14 +504,6 @@ set_perm "$MODPATH/uninstall.sh" 0 0 0755 "u:object_r:system_file:s0"
 # log shows it executing service.sh for every module that has one -- so
 # keeping the script here is both safer and simpler.
 ui_print "- Keeping the boot script inside the module."
-
-# Remove a general script left behind by an earlier install. It is a copy of
-# what used to live here, and while it is still executable it would start a
-# second daemon alongside the module's own.
-if [ -f "$SERVICE_DIR/tailscaled_service.sh" ]; then
-	rm -f "$SERVICE_DIR/tailscaled_service.sh" 2>/dev/null || true
-	ui_print "- Removed the old general script (it would start a second daemon)."
-fi
 
 # The boot script is the only thing that starts the daemon when the phone
 # boots, so a missing or non-executable copy means a phone with no Tailscale
@@ -339,83 +535,61 @@ _ts_id="$(sed -n 's/^id=//p' "$MODPATH/module.prop" 2>/dev/null | head -1)"
 [ -n "$_ts_id" ] || _ts_id="paras-tailscaled"
 echo "/data/adb/modules/${_ts_id}" > "$TS_DIR/module-dir" 2>/dev/null || true
 
-ui_print "- Installing the TailBridge app..."
-# The companion app is the only interface this fork ships: it provides Taildrop
-# (there is no other way to send a file, because this module deliberately leaves
-# the Android VPN slot free so the Play Store app cannot take it) plus every
-# setting known to take effect. A failed install must not abort the module --
-# the daemon is the part people cannot do without.
-APP_APK="$TS_DIR/app/TailBridge.apk"
-mkdir -p "${TS_DIR}/app"
-unzip -qqjo "$ZIPFILE" 'app/TailBridge.apk' -d "${TS_DIR}/app" 2>/dev/null || true
-if [ -f "$APP_APK" ]; then
-	set_perm "$APP_APK" 0 0 0644
-	if pm install -r -g "$APP_APK" >/dev/null 2>&1; then
-		ui_print "  TailBridge installed."
-	elif pm install -r -g -d "$APP_APK" >/dev/null 2>&1; then
-		# Downgrading: the new build has a lower version code than the one
-		# installed, and Android refuses that without -d.
-		ui_print "  TailBridge installed (downgraded)."
-	else
-		# Almost always a signing mismatch.
-		#
-		# Every build signs the app with a key generated on the spot, so two
-		# builds have different signatures and Android refuses to replace one
-		# with the other. Left alone, flashing a new module would leave the
-		# old app installed: the daemon updates, the app does not, and the
-		# two disagree about what the module can do.
-		#
-		# The app holds nothing of its own -- the daemon keeps the login and
-		# the settings live in the module -- so removing it and installing
-		# again loses nothing, and it makes a flash do what it says.
-		ui_print "  Replacing TailBridge (the new one is signed differently)."
-		pm uninstall com.paras.tailbridge >/dev/null 2>&1
-		if pm install -g "$APP_APK" >/dev/null 2>&1; then
-			ui_print "  TailBridge installed."
-		else
-			ui_print "  Could not install TailBridge automatically."
-			ui_print "  Install it later with:"
-			ui_print "    pm install -r $APP_APK"
-		fi
-	fi
+# Retain recognized historical registrations beside the prior runtime. They
+# must be recoverable with it if installation is interrupted before commit.
+if [ "$refresh" != yes ]; then
+    legacy_boot "$SERVICE_DIR" general-boot retire && legacy_boot "$KSU_SERVICE_DIR" ksu-boot retire ||
+        install_failed
+    rm "$pending" || install_failed
+fi
+if [ "$install_app" = yes ]; then
+    rm -f "$TS_DIR/.skip-tailbridge" || abort "Cannot save companion preference"
 else
-	ui_print "  APK missing from this package."
+    [ -f "$TS_DIR/.skip-tailbridge" ] || (set -C; : > "$TS_DIR/.skip-tailbridge") || abort "Cannot save CLI-only preference"
+fi
+APP_APK="$TS_DIR/app/TailBridge.apk"
+# If PM committed before the last installer stopped, an identical signed
+# monolithic APK needs no second replacement. Never infer this by version alone.
+previous_install_matches() {
+    [ -n "${backup:-}" ] && [ -f "$backup/app/replacement-pending" ] && installed_matches
+}
+installed_matches() {
+    result=$(timeout 10 pm path --user 0 "${APP_PACKAGE:-com.tailbridge}" 2>/dev/null) || return 1
+    case "$result" in package:/data/app/*/base.apk) ;; *) return 1 ;; esac
+    installed=${result#package:}
+    case "$installed" in *[!a-zA-Z0-9_./~=+-]*|*/../*) return 1 ;; esac
+    [ -f "$installed" ] && [ ! -L "$installed" ] && cmp -s "$installed" "$APP_APK"
+}
+# Only a completely extracted candidate can reach Android. Package Manager
+# checks package, signature lineage and version before committing replacement.
+if [ -f "$TS_DIR/.skip-tailbridge" ]; then
+    ui_print "- CLI-only mode. Existing applications left untouched."
+elif [ -f "$TS_DIR/app/replacement-pending" ] && [ -s "$APP_APK" ] && [ ! -L "$APP_APK" ]; then
+    set_perm "$APP_APK" 0 0 0644
+    pm_report=$(mktemp "$TS_DIR/app/.pm.XXXXXXXX") || abort "Cannot record Android installation result."
+    if previous_install_matches || { pm install -r --pkg "${APP_PACKAGE:-com.tailbridge}" -S "$(wc -c < "$APP_APK")" < "$APP_APK" >"$pm_report" 2>&1 && installed_matches; }; then
+        mv "$TS_DIR/app/replacement-pending" "$TS_DIR/app/replacement-accepted" ||
+            ui_print "! Cannot clear replacement marker. Verify the installed companion."
+        ui_print "  TailBridge installed. Exact APK verified for user 0."
+    else
+        if [ "${APP_PACKAGE:-com.tailbridge}" = com.tailbridge.dev ]; then
+            ui_print "! This Dev APK can only update com.tailbridge.dev signed with the same development key."
+        fi
+        case "$(head -c 2048 "$pm_report")" in
+            *UPDATE_INCOMPATIBLE*|*SIGNATURE*|*CERTIFICATES*)
+                ui_print "! ${APP_PACKAGE:-com.tailbridge} signing conflict. Use an APK signed by the original key. Keep the existing app." ;;
+            *VERSION_DOWNGRADE*) ui_print "! Installed app is newer. Use an equal or higher version code." ;;
+            *INSUFFICIENT_STORAGE*) ui_print "! Android needs more space. Free storage and retry." ;;
+            *Success*) ui_print "! Android accepted the request but installed bytes could not be verified. Check the app after reboot." ;;
+            *) ui_print "! TailBridge replacement unverified. Check Android package compatibility and available storage." ;;
+        esac
+    fi
+    rm -f "$pm_report"
+else
+    ui_print "! Staged TailBridge unavailable. Existing application retained."
 fi
 ui_print ""
-ui_print "  AFTER REBOOT: open TailBridge and grant it root permission --"
-ui_print "  KernelSU Manager -> Superuser -> TailBridge -> allow."
-ui_print "  Without it TailBridge cannot reach the daemon and will say so."
+ui_print "  After reboot: run reborn help in a root terminal."
+ui_print "  TailBridge is optional and requires root access when used."
 
-ui_print "- Starting service in background."
-${TS_SCRIPTS_DIR}/start.sh postinstall 2>&1 &
-if [ ! -f "/system/bin/tailscale" ] || ! cmp --silent "/system/bin/tailscale" "$MODPATH/system/bin/tailscale"; then
-	ui_print "- Link file to /dev/."
-	ln -sf "$TS_SCRIPTS_DIR/tailscaled.service" /dev/tailscaled.service
-	ln -sf "$TS_BIN_DIR/tailscaled" /dev/tailscaled
-	ln -sf "$TS_BIN_DIR/tailscaled" /dev/tailscale
-	ui_print "-----------------------------------------------------------"
-	ui_print " Instructions       "
-	ui_print "-----------------------------------------------------------"
-	ui_print "- If you not reboot, execute with /dev/tailscale or /dev/tailscaled.service."
-	ui_print "- After reboot, you can use tailscale and tailscaled.service directly."
-	if [ ! -f "$TS_DIR/tailscaled.state" ]; then
-		ui_print "- Quickstart to new user :"
-		ui_print "  su -c '/dev/tailscale login'"
-		ui_print "  su -c '/dev/tailscaled.service status'"
-		ui_print "- Read the README.md"
-	else
-		ui_print "- Tailscaled service manager :"
-		ui_print "  su -c '/dev/tailscaled.service'"
-	fi
-else
-	if [ ! -f "$TS_DIR/tailscaled.state" ]; then
-		ui_print "- Quickstart to login :"
-		ui_print "  su -c 'tailscale login'"
-		ui_print "  su -c 'tailscaled.service status'"
-		ui_print "- Read the README.md"
-	else
-		ui_print "- Tailscaled service manager :"
-		ui_print "  su -c 'tailscaled.service'"
-	fi
-fi
-[ -n "${DEBUG:-}" ] && { set +ue; } || true
+ui_print "- Runtime staged. Activation requires module promotion and reboot. Check reborn doctor afterwards."

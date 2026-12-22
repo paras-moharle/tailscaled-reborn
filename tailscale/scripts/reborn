@@ -1,0 +1,360 @@
+#!/system/bin/sh
+# Root terminal interface. No app, shell evaluation or background service.
+set -eu
+DIR=$(dirname "$(realpath "$0")")
+usage() {
+    cat <<'USAGE'
+reborn admin                  list profiles, selected exit, routes and hostname
+reborn admin ACTION VALUE     switch ID, remove INACTIVE_ID, add HTTPS_ORIGIN, hostname NAME, routes CIDRS,
+                              exit PEER_ID or lan on|off. Use '' to clear exit,
+                              hostname or routes, or add '' for Tailscale.
+reborn snapshot-v1           private typed LocalAPI status and peers
+reborn peer-check-v1         check enrolled peer via disco (Self, User, Tailnet, Peer JSON on stdin)
+reborn drive-read-v2         Taildrive read JSON on stdin (discover, list, stat, validator-bound read or stream)
+reborn drive-create-v1       Taildrive create JSON line (folder or upload, wait READY then uint32 BE frames up to 65536 bytes, zero ends)
+reborn incoming-v1           watch incoming count, bytes and total for up to 12s
+reborn nextdns-v1            compare global policy with ID, DoH URL or NextDNS IPv6 on stdin
+reborn resolvers-v1          inspect tailnet DNS policy (resolver URL paths omitted)
+reborn dns-health-v1          check daemon MagicDNS answers for this node
+reborn adb status             inspect authenticated tailnet ADB eligibility and connect command
+reborn adb session            allow your same-account computers until reboot, confirm ENABLE
+reborn adb boot               allow across boots on eligible systems, confirm ENABLE
+reborn adb off                revoke route and release only the owned socket setting
+reborn logs                   last 80 daemon events, categories only (64 KiB window)
+reborn doctor                 sanitized daemon, receiver and network snapshot
+reborn start|stop|restart     set desired daemon state
+reborn status|peers           local Tailscale status or peer list
+reborn folder [PATH]         show or change the receive folder on shared storage
+reborn receive                recheck the automatic inbox for pending files (JSON)
+reborn receipts               show the last 30 verified local publications (private JSON)
+reborn receiver               check the background receiver
+reborn network-inspect-v1    read profiles, routing preferences, forwarding and kernel observations
+reborn admin dns-policy automatic|external|managed|split|released|settle   profile DNS only, no Android redirects
+reborn admin accept|snat|offer on|off  verify route acceptance, source NAT or exit advertisement
+reborn network                sanitized daemon preference snapshot
+reborn network OPTION on|off  set and verify dns, routes, shields, ssh, snat or offerexit
+reborn version                installed CLI version
+reborn login https://HOST    authenticate with a Headscale server
+reborn login|logout           interactive authentication or explicit sign-out
+reborn admin connection on|off  request connection or disconnection without logging out
+reborn update policy manual|notify|automatic HOURS  set check interval (24-168)
+reborn update progress|watch|history  follow one operation or list recent outcomes
+reborn update cancel ID  request cancellation before activation
+reborn update recover         clear only an interrupted update proven never selected
+reborn update status|inspect|check|apply|rollback  manage authenticated generations
+reborn capabilities           show the installed module command contracts
+reborn companion status       check future APK installation preference
+reborn companion on|off       allow or skip APK install on future module upgrades
+For native options use tailscale directly, e.g. tailscale set --accept-routes
+USAGE
+}
+case "${1:-}" in ''|help|-h|--help) usage; exit 0 ;; esac
+set +u
+. "$DIR/../settings.sh"
+set +x
+. "$DIR/ownership.sh"
+network_snapshot() {
+    # Integrated modules read typed fields from LocalAPI. Keep native
+    # CLI set for upstream validation and SSH risk checks.
+    if [ -x "$TS_BIN_DIR/reborn-controller" ]; then
+        "$TS_BIN_DIR/tailscaled" --reborn-network
+        return $?
+    fi
+    # debug prefs can include credentials. Only emit these four boolean fields.
+    # Force jq to reject partial output even when the shell lacks pipefail.
+    { timeout 5 "$TS_CLI" debug prefs 2>/dev/null || printf '\ninvalid\n'; } |
+        "$TS_BIN_DIR/jq" -sce '
+        def flag: if type=="boolean" then . else null end;
+        if length!=1 or (.[0]|type)!="object" then error("prefs") else
+        .[0] | {dns:(.CorpDNS|flag),routes:(.RouteAll|flag),
+                shields:(.ShieldsUp|flag),ssh:(.RunSSH|flag)} end' 2>/dev/null
+}
+case "$#:$1" in
+    1:folder) exec "$TS_BIN_DIR/tailscaled" --reborn-folder show ;;
+    1:folder-if|1:folder-v1|2:folder)
+        exec 9>>"$TS_DIR/lifecycle.lock"
+        ts_lock 9 || exit 1
+        if [ "$1" = folder-if ]; then exec "$TS_BIN_DIR/tailscaled" --reborn-folder compare 9>&9; fi
+        if [ "$1" = folder-v1 ]; then exec "$TS_BIN_DIR/tailscaled" --reborn-folder set 9>&9; fi
+        printf '%s' "$2" | "$TS_BIN_DIR/tailscaled" --reborn-folder set 9>&9 ;;
+    1:drive-read-v1) exec timeout 24 "$TS_BIN_DIR/tailscaled" --reborn-drive ;;
+    1:drive-read-v2) exec timeout 21600 "$TS_BIN_DIR/tailscaled" --reborn-drive ;;
+    1:drive-create-v1) exec timeout 21600 "$TS_BIN_DIR/tailscaled" --reborn-drive-create ;;
+    1:peer-check-v1) exec timeout 17 "$TS_BIN_DIR/tailscaled" --reborn-peer-check ;;
+    1:incoming-v1) exec timeout 15 "$TS_BIN_DIR/tailscaled" --reborn-incoming ;;
+    1:nextdns-v1) exec timeout 15 "$TS_BIN_DIR/tailscaled" --reborn-nextdns ;;
+    1:resolvers-v1) exec timeout 26 "$TS_BIN_DIR/tailscaled" --reborn-resolvers ;;
+    1:network-inspect-v1) exec timeout 26 "$TS_BIN_DIR/tailscaled" --reborn-admin inspect ;;
+    1:admin) exec timeout 25 "$TS_BIN_DIR/tailscaled" --reborn-admin show ;;
+    1:admin-v1|3:admin)
+        exec 9>>"$TS_DIR/lifecycle.lock"
+        ts_lock 9 || exit 1
+        if [ "$1" = admin-v1 ]; then
+            exec timeout 60 "$TS_BIN_DIR/tailscaled" --reborn-admin edit 9>&9
+        fi
+        rev=$(timeout 25 "$TS_BIN_DIR/tailscaled" --reborn-admin show | "$TS_BIN_DIR/jq" -er '.Revision') || exit 1
+        "$TS_BIN_DIR/jq" -nc --arg r "$rev" --arg a "$2" --arg v "$3" '{Revision:$r,Action:$a,Value:$v}' |
+            timeout 60 "$TS_BIN_DIR/tailscaled" --reborn-admin edit 9>&9 ;;
+    2:session-v1|2:session-v2)
+        case "$1.$2" in session-v1.login|session-v1.logout|session-v2.begin|session-v2.resume) ;; *) exit 2 ;; esac
+        exec 9>>"$TS_DIR/lifecycle.lock"
+        ts_lock 9 || exit 1
+        exec timeout 35 "$TS_BIN_DIR/tailscaled" --reborn-session "$2" 9>&9 ;;
+    1:dns-health-v1) exec "$TS_BIN_DIR/tailscaled" --reborn-dns-health ;;
+    1:snapshot-v1) exec "$TS_BIN_DIR/tailscaled" --reborn-snapshot ;;
+    1:capabilities)
+        features=$("$TS_BIN_DIR/tailscaled" --reborn-capabilities 2>/dev/null) || features=''
+        result="lifecycle-v1 network-v1"
+        for feature in snapshot-v1 session-v1 generations-v1 routing-v1 dns-health-v1 admin-v1 resolvers-v1 nextdns-v1 incoming-v1 receipts-v1 folder-v1 drive-read-v1 drive-read-v2 drive-create-v1 session-v2 connection-v1 peer-check-v1 network-inspect-v1 dns-policy-v1 service-v1 adb-tailnet-v1; do
+            case " $features " in *" $feature "*) result="$result $feature" ;; esac
+        done
+        echo "$result" ;;
+    1:adb|2:adb|3:adb)
+        op=${2:-status}
+        case "$op" in
+            status|off) [ "$#" -le 2 ] || exit 2; scope=- ;;
+            session|boot)
+                if [ "$#" = 3 ]; then
+                    scope=$3
+                else
+                    info=$(timeout 8 "$TS_BIN_DIR/tailscaled" --reborn-adb status -)
+                    printf '%s\n' "$info" | "$TS_BIN_DIR/jq" -r '.Reason'
+                    scope=$(printf '%s' "$info" | "$TS_BIN_DIR/jq" -er 'select(.Eligible==true) | .Scope') || exit 1
+                    echo "Allow same-account peers to request ADB ($op). Authorized computers can control this phone. Setup can interrupt USB debugging. Boot mode may restart adbd after reboot. Type ENABLE."
+                    IFS= read -r answer && [ "$answer" = ENABLE ] || exit 1
+                fi
+                [ "${#scope}" = 64 ] || exit 2
+                case "$scope" in *[!0-9a-f]*) exit 2 ;; esac ;;
+            *) exit 2 ;;
+        esac
+        result=$(timeout 10 "$TS_BIN_DIR/tailscaled" --reborn-adb "$op" "$scope") || {
+            echo "ADB operation unconfirmed. Check root, active module and reborn adb status before retrying." >&2
+            exit 1
+        }
+        if [ -t 1 ]; then
+            printf '%s' "$result" | "$TS_BIN_DIR/jq" -er '
+                "ADB over Tailscale · " + (if .Enabled then "enabled" elif .Configured then "configured, unavailable" else "off" end),
+                ("Start on boot · " + (if .Persistent then "yes" else "no" end)), .Reason,
+                (if .Enabled then .Command, "Run on your computer. Verify the Android RSA fingerprint. Check adb devices and tailnet TCP 5555 access." else empty end),
+                (if .Configured or .Cleanup then "Revoke with reborn adb off" else empty end)'
+            case "$op" in
+                session|boot) printf '%s' "$result" | "$TS_BIN_DIR/jq" -e '.Enabled == true' >/dev/null ;;
+                off) printf '%s' "$result" | "$TS_BIN_DIR/jq" -e '.Cleanup == false' >/dev/null ;;
+            esac
+        else
+            printf '%s
+' "$result"
+        fi ;;
+    1:logs)
+        file="$TS_DIR/run/tailscaled.log"
+        [ -f "$file" ] && [ ! -L "$file" ] && [ -r "$file" ] || { echo "Daemon log unavailable" >&2; exit 1; }
+        # Never interpolate source tokens, timestamps, URLs or exception text.
+        { tail -c 65536 "$file" 2>/dev/null && printf '\nEND_OK\n'; } |
+        LC_ALL=C awk '
+          { line=tolower($0); last=$0 }
+          /^(END_OK)?$/ {next}
+          { label="Other event"
+            if (line ~ /error|fail|denied|timeout|panic/) label="Failure signal"
+            else if (line ~ /warn/) label="Warning"
+            else if (line ~ /switching ipn state|backendstate/) label="State transition"
+            else if (line ~ /netcheck|magicsock|derp/) label="Connectivity"
+            else if (line ~ /dns:/) label="DNS"
+            else if (line ~ /control:/) label="Control plane"
+            events[n++ % 80]=label }
+          END {if(last!="END_OK") exit 1
+               if(n==0) print "No events"
+               for(i=n>80?n-80:0;i<n;i++) print events[i%80]}' ;;
+    1:doctor)
+        companion=unconfirmed
+        if [ -f "$TS_DIR/.skip-tailbridge" ]; then
+            companion=disabled
+        elif [ -f "$TS_DIR/app/replacement-pending" ]; then
+            companion=pending
+        elif [ -f "$TS_DIR/app/replacement-accepted" ]; then
+            companion=accepted
+        fi
+        wanted=unknown
+        if [ -f "$TS_DIR/run/daemon.wanted" ]; then
+            case "$(cat "$TS_DIR/run/daemon.wanted")" in
+                running) wanted=running ;;
+                stopped) wanted=stopped ;;
+            esac
+        fi
+        recovery=unknown
+        if [ -f "$TS_DIR/run/recovery.state" ]; then
+            value=$(cat "$TS_DIR/run/recovery.state" 2>/dev/null || true)
+            case "$value" in healthy|degraded|recovering|exhausted|missing|disabled|stopped) recovery=$value ;; esac
+        fi
+        receipt=unknown; streak=0
+        if [ -f "$TS_DIR/run/receiver.health" ] &&
+           IFS=' ' read -r outcome failures < "$TS_DIR/run/receiver.health"; then
+            case "$outcome" in starting|empty|published|partial|failed|storage) receipt=$outcome ;; esac
+            case "$failures" in [0-6]) streak=$failures ;; esac
+        fi
+        daemon=false; receiver=false; supervisor=false
+        ts_owned "$TS_DIR/daemon.owner" >/dev/null && daemon=true
+        ts_owned "$TS_DIR/receiver.owner" >/dev/null && receiver=true
+        ts_owned "$TS_DIR/supervisor.owner" >/dev/null && supervisor=true
+        if [ "$supervisor" != true ]; then recovery=unknown; fi
+        checked=0
+        if [ "$daemon" = true ] && [ "$supervisor" = true ] && [ -f "$TS_DIR/run/last-health" ] &&
+            read -r sampled identity < "$TS_DIR/run/last-health" && [ "$identity" = "$(cat "$TS_DIR/daemon.owner")" ]; then
+            case "$sampled" in ''|0*|*[!0-9]*) ;; *) [ "${#sampled}" -le 11 ] && checked=$sampled ;; esac
+        fi
+        policy=unknown
+        if [ -f "$TS_DIR/run/policy.json" ]; then
+            IFS= read -r boot < /proc/sys/kernel/random/boot_id || boot=''
+            policy=$("$TS_BIN_DIR/jq" -er --arg boot "$boot" '
+                if .Boot != $boot then "old-boot"
+                elif .Review==true then "review"
+                elif .Forward==true or ([.Rules[]|length]|add // 0)>0 then "recorded"
+                else "clear" end' "$TS_DIR/run/policy.json" 2>/dev/null) || policy=unknown
+            if [ "$daemon" != true ] && [ "$policy" = recorded ]; then policy=review; fi
+        fi
+        generation=seed
+        if [ -e "$TS_DIR/generations/state.json" ]; then
+            generation=$("$TS_BIN_DIR/jq" -er 'if .Pending!="" then "pending" else "committed" end' "$TS_DIR/generations/state.json" 2>/dev/null) || generation=unknown
+        fi
+        # Report only projected facts. Never export raw status, URIs or profile records.
+        module=''
+        if [ -f "${TS_MOD_PROP:-}" ]; then
+            module=$(sed -n 's/^version=//p' "$TS_MOD_PROP" | head -1 | cut -c1-48)
+        fi
+        check_result=null
+        if [ -f "$TS_DIR/update-result.json" ]; then
+            check_result=$("$TS_BIN_DIR/jq" -sec 'if length == 1 then .[0] else null end |
+                {verified:(if (.verified|type)=="number" and .verified>=0 and .verified<=9999999999 then .verified else null end),
+                 result:(.result as $r | if (["current","available","activated","rolled-back","expired","quarantined","offline","verification","storage","permission","state-review-required","recovery-required","incompatible","module-upgrade-required","busy","settling","checking","downloading","activating","paused","cancelled"]|index($r))!=null then $r else "unknown" end)}
+                ' "$TS_DIR/update-result.json" 2>/dev/null) || check_result=null
+        fi
+        data=$(timeout 5 "$TS_CLI" status --json --peers=false 2>/dev/null) || data=''
+        printf '%s' "$data" | "$TS_BIN_DIR/jq" -sc --arg module "$module" --argjson update "$check_result" --arg companion "$companion" --arg recovery "$recovery" --arg wanted "$wanted" --argjson owned "$daemon" \
+          --arg policy "$policy" --arg generation "$generation" --argjson checked "$checked" --arg receipt "$receipt" --argjson streak "$streak" --argjson receiver "$receiver" --argjson supervisor "$supervisor" '
+          (if length == 1 then .[0] else null end) as $s |
+          {module:(if ($module|test("^v?[0-9]+([.][0-9]+){2}(-profile)?$")) then $module else null end),
+           engine:(($s.Version // "") | if type=="string" and test("^[0-9]+([.][0-9]+){2}(-t[a-f0-9]{7,40})?(-reborn[.]r[0-9]+)?$") then . else null end),
+           update:$update,
+           ipv4:(if ($s.TailscaleIPs|type)=="array" then any($s.TailscaleIPs[];type=="string" and contains(".")) else null end),
+           ipv6:(if ($s.TailscaleIPs|type)=="array" then any($s.TailscaleIPs[];type=="string" and contains(":")) else null end),
+           exitSelected:(if $s.BackendState=="Running" then ($s.ExitNodeStatus!=null) else null end),
+           policy:$policy,generation:$generation,lastHealth:$checked,lastSweep:$receipt,consecutiveFailuresCapped:$streak,companion:$companion,recovery:$recovery,wanted:$wanted,owned:$owned, receiver:$receiver, supervisor:$supervisor,
+           api:($s.BackendState|type=="string" and length>0),
+           state:(if ($s.BackendState|type)=="string" and (["Running","Starting","NeedsLogin","NeedsMachineAuth","Stopped","NoState"]|index($s.BackendState))!=null then $s.BackendState else "Unknown" end),
+           mode:(if $s.TUN==true then "kernel" elif $s.TUN==false then "userspace" else "unknown" end),
+           online:(if ($s.Self.Online|type)=="boolean" then $s.Self.Online else null end),
+           warnings:(if ($s.Health|type)=="array" then ($s.Health|length) else null end)}' 2>/dev/null ||
+            { echo "Invalid daemon response" >&2; exit 1; }
+        ;;
+    1:network) network_snapshot ;;
+    3:network)
+        case "$2" in
+            dns) flag=accept-dns ;;
+            routes) flag=accept-routes ;;
+            shields) flag=shields-up ;;
+            ssh) flag=ssh ;;
+            snat) flag=snat-subnet-routes ;;
+            offerexit) flag=advertise-exit-node ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        case "$3" in
+            on) value=true ;;
+            off) value=false ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        exec 9>>"$TS_DIR/lifecycle.lock"
+        ts_lock 9 || { echo "Lifecycle busy" >&2; exit 1; }
+        case "$2" in
+            dns|routes|snat|offerexit|shields|ssh)
+                capabilities=$("$TS_BIN_DIR/tailscaled" --reborn-capabilities 2>/dev/null) || capabilities=''
+                feature=network-inspect-v1
+                [ "$2" != dns ] || feature=dns-policy-v1
+                case " $capabilities " in
+                    *" $feature "*)
+                        requested=$3
+                        case "$2" in dns)
+                            action=dns-policy
+                            if [ "$3" = on ]; then requested=managed; else requested=external; fi ;;
+                            ssh) action=ssh ;; shields) action=shields ;; routes) action=accept ;; offerexit) action=offer ;; snat) action=snat ;; esac
+                        revision=$(timeout 25 "$TS_BIN_DIR/tailscaled" --reborn-admin show | "$TS_BIN_DIR/jq" -er '.Revision') || exit 1
+                        "$TS_BIN_DIR/jq" -nc --arg r "$revision" --arg a "$action" --arg v "$requested" '{Revision:$r,Action:$a,Value:$v}' |
+                            timeout 60 "$TS_BIN_DIR/tailscaled" --reborn-admin edit 9>&9 >/dev/null ||
+                            { echo "Network change unconfirmed. Check transfers, DNS ownership and routing preferences with reborn admin." >&2; exit 1; }
+                        after=$(network_snapshot) || exit 1
+                        if [ "$2" = dns ]; then
+                            printf '%s\n' "$after" | "$TS_BIN_DIR/jq" -se --argjson expected "$value" 'length == 1 and .[0].dns == $expected' >/dev/null ||
+                                { echo "DNS readback changed. Inspect reborn admin before retrying." >&2; exit 1; }
+                        fi
+                        printf '%s\n' "$after"
+                        exit 0 ;;
+                esac ;;
+        esac
+        # Native SSH retains upstream SSH session risk checks. Legacy
+        # engines without structured admin still serialize against transfers.
+        exec 4>>"$TS_DIR/transfer.lock"
+        ts_lock 4 || { echo "Transfers active. Retry when idle." >&2; exit 1; }
+        current=$(network_snapshot) || { echo "Cannot read preferences" >&2; exit 1; }
+        old=$(printf '%s' "$current" | "$TS_BIN_DIR/jq" -r --arg k "$2" '.[$k]') || exit 1
+        case "$old" in true|false) ;; *) echo "Preference unavailable" >&2; exit 1 ;; esac
+        if [ "$old" != "$value" ]; then
+            case "$2:$value" in
+                snat:false|offerexit:true)
+                    printf '%s' "$current" | "$TS_BIN_DIR/jq" -e --arg k "$2" \
+                        'if $k=="snat" then .offerexit==false else .snat==true end' >/dev/null ||
+                        echo "Exit node traffic may fail without source NAT." >&2 ;;
+            esac
+            timeout 15 "$TS_CLI" set "--$flag=$value" >/dev/null 2>&1 ||
+                { echo "Set failed or timed out. Check reborn network." >&2; exit 1; }
+        fi
+        after=$(network_snapshot) || { echo "Could not verify change" >&2; exit 1; }
+        printf '%s' "$after" | "$TS_BIN_DIR/jq" -e --arg k "$2" --argjson v "$value" '.[$k]==$v' >/dev/null ||
+            { echo "Preference not confirmed" >&2; exit 1; }
+        printf '%s\n' "$after" ;;
+    1:start|1:stop|1:restart) exec "$DIR/tailscaled.service" "$1" ;;
+    1:receipts) exec "$TS_BIN_DIR/tailscaled" --reborn-receipts list ;;
+    1:remove-receipts-v1) exec "$TS_BIN_DIR/tailscaled" --reborn-receipts remove ;;
+    1:receive) exec "$DIR/tailscaled.receive" once ;;
+    1:receiver) exec "$DIR/tailscaled.receive" status ;;
+    1:peers) exec "$TS_CLI" status --peers=true --self=false ;;
+    1:status|1:version|1:login|1:logout) exec "$TS_CLI" "$1" ;;
+    2:login)
+        # Only HTTPS origins, no credentials, query, path or shell evaluation.
+        case "$2" in https://*) host=${2#https://} ;; *) exit 2 ;; esac
+        case "$host" in *[!A-Za-z0-9.:-]*|*..*|*:*:*) exit 2 ;; esac
+        case "$host" in
+            *:*) port=${host##*:}; host=${host%:*}
+                case "$port" in ''|0*|*[!0-9]*|??????*) exit 2 ;; esac
+                [ "$port" -le 65535 ] || exit 2 ;;
+        esac
+        [ "${#host}" -le 253 ] && printf '%s\n' "$host" |
+            grep -Eq '^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$' || exit 2
+        exec "$TS_CLI" login "--login-server=$2" ;;
+    1:policy-if) exec "$DIR/tailscaled.update" policy ;;
+    4:update)
+        [ "$2" = policy ] || exit 2
+        case "$3" in manual|notify|automatic) ;; *) exit 2 ;; esac
+        case "$4" in ''|0*|*[!0-9]*|????*) exit 2 ;; esac
+        [ "$4" -ge 24 ] && [ "$4" -le 168 ] || exit 2
+        printf '{"mode":"%s","hours":%s}\n' "$3" "$4" | "$DIR/tailscaled.update" policy ;;
+    3:update)
+        [ "$2" = cancel ] || exit 2
+        printf '%s\n' "$3" | "$DIR/tailscaled.update" cancel ;;
+    2:update)
+        case "$2" in
+            recover) exec "$DIR/tailscaled.update" recover-prepared ;;
+            apply) exec "$DIR/tailscaled.update" run ;;
+            progress|watch|history|status|inspect|check|rollback|confirm-apply|confirm-rollback) exec "$DIR/tailscaled.update" "$2" ;;
+            *) usage >&2; exit 2 ;;
+        esac ;;
+    2:companion)
+        case "$2" in
+            status) if [ -f "$TS_DIR/.skip-tailbridge" ]; then echo off; else echo on; fi; exit 0 ;;
+            off) [ ! -L "$TS_DIR/.skip-tailbridge" ] || exit 1
+                 [ -f "$TS_DIR/.skip-tailbridge" ] || (set -C; : > "$TS_DIR/.skip-tailbridge")
+                 [ -f "$TS_DIR/.skip-tailbridge" ] || exit 1 ;;
+            on) rm -f "$TS_DIR/.skip-tailbridge"; [ ! -e "$TS_DIR/.skip-tailbridge" ] || exit 1 ;;
+            *) usage >&2; exit 2 ;;
+        esac
+        echo "Companion installation on subsequent upgrades: $2. Existing apps unchanged."
+        ;;
+    *) usage >&2; exit 2 ;;
+esac

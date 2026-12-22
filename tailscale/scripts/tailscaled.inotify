@@ -11,10 +11,10 @@ service_control() {
   if [ "${monitor_file}" = "disable" ]; then
     if [ "${events}" = "d" ]; then
       echo "${CURRENT_TIME} [Info]: ✔ Starting tailscaled service" >>"${TS_RUN_LOG_FILE}"
-      tailscaled.service start >>"${TS_RUN_LOG_FILE}" 2>&1
+      tailscaled.service recover >>"${TS_RUN_LOG_FILE}" 2>&1
     elif [ "${events}" = "n" ]; then
       echo "${CURRENT_TIME} [Info]: ✘ Stopping tailscaled service" >>"${TS_RUN_LOG_FILE}"
-      tailscaled.service stop >>"${TS_RUN_LOG_FILE}" 2>&1
+      tailscaled.service suspend >>"${TS_RUN_LOG_FILE}" 2>&1
     fi
   fi
 }

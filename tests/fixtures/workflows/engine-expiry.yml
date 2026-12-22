@@ -1,0 +1,30 @@
+name: Engine metadata renewal warning
+on:
+  schedule:
+    - cron: '37 5 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  expiry:
+    if: vars.REBORN_DISTRIBUTION == 'enabled'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Warn seven days before channel expiry and sixty days before root expiry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          file() {
+            gh api -H "Accept: application/vnd.github.raw+json" "repos/$GITHUB_REPOSITORY/contents/$1?ref=updates"
+          }
+          check() {
+            expiry=$(jq -er .signed.expires)
+            if (( $(date -ud "$expiry" +%s) <= $(date +%s) + $1 * 86400 )); then
+              echo "::error::Review signed metadata expiry and renew offline"
+              exit 1
+            fi
+          }
+          file metadata/timestamp.json | check 7
+          file floor.json | jq -er .Root | base64 -d | check 60

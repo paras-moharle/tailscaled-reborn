@@ -44,17 +44,56 @@ VERSION="${TAG#v}"                      # 1.104.1
 SHORT="${VERSION%%-*}"                  # strip -pre / -dev suffixes for asset names
 
 WORKDIR="$(mktemp -d)"
+OUT="${REBORN_OUTPUT:-$REPO_ROOT/dist}"
+mkdir -p "$OUT"
 trap 'rm -rf "$WORKDIR"' EXIT
 
 echo "==> Fetching upstream $TAG"
-git clone -q --depth 1 --branch "$TAG" "$UPSTREAM" "$WORKDIR/tailscale"
-
+if [[ -n "${REBORN_UPSTREAM_COMMIT:-}" ]]; then
+    [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$REBORN_UPSTREAM_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+    [[ "${PATCH:-1}" =~ ^[1-9][0-9]{0,5}$ ]]
+    [[ "$(go env GOVERSION)" = "go$(awk '/^go /{print $2}' "$HERE/go.mod")" ]]
+    (cd "$WORKDIR" && GOWORK=off go mod download -json "tailscale.com@$TAG") > "$OUT/source.json"
+    src=$(python3 - "$OUT/source.json" "$TAG" "$REBORN_UPSTREAM_COMMIT" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+o=d["Origin"]
+if (d["Version"]!=sys.argv[2] or o["Hash"]!=sys.argv[3] or o["URL"]!="https://github.com/tailscale/tailscale"
+    or o["Ref"]!="refs/tags/"+sys.argv[2] or not d["Sum"].startswith("h1:")):
+    raise SystemExit("Unconfirmed Go module origin")
+print(d["Dir"])
+PY
+    )
+    cp -R "$src" "$WORKDIR/tailscale"
+    chmod -R u+w "$WORKDIR/tailscale"
+    python3 - "$OUT/source.json" <<'PY'
+import json,sys
+from pathlib import Path
+p=Path(sys.argv[1])
+data=json.loads(p.read_bytes())
+p.write_text(json.dumps({k:data[k] for k in ("Version","Origin","Sum","GoModSum","Path")})+"\n")
+PY
+    export GIT_CEILING_DIRECTORIES="$WORKDIR"
+else
+    git clone -q --depth 1 --branch "$TAG" "$UPSTREAM" "$WORKDIR/tailscale"
+fi
+python3 "$HERE/integrations.py" "$WORKDIR/tailscale" "$WORKDIR/clean.json"
 echo "==> Applying Android port"
 TS_UPDATE_REPO="$TS_UPDATE_REPO" "$HERE/port-android.sh" "$WORKDIR/tailscale"
+python3 "$HERE/attach-bridge.py" "$WORKDIR/tailscale"
 
+python3 "$HERE/integrations.py" "$WORKDIR/tailscale" "$OUT/integrations.json" "$WORKDIR/clean.json"
+(cd "$WORKDIR" && go work init ./tailscale "$REPO_ROOT/next/helper")
 cd "$WORKDIR/tailscale"
 
-eval "$(./build_dist.sh shellvars)"
+if [[ -n "${REBORN_UPSTREAM_COMMIT:-}" ]]; then
+    VERSION_GIT_HASH=$REBORN_UPSTREAM_COMMIT
+    VERSION_SHORT=$VERSION
+    VERSION_LONG="$VERSION-t${VERSION_GIT_HASH:0:9}-reborn.r${PATCH:-1}"
+    [[ "$(cat VERSION.txt)" == "$VERSION" ]]
+else
+    eval "$(./build_dist.sh shellvars)"
+fi
 echo "==> upstream reports: $VERSION_LONG ($VERSION_GIT_HASH)"
 
 BUILD_TAGS="$(GOOS= GOARCH= go run ./cmd/featuretags \
@@ -66,7 +105,7 @@ LDFLAGS="-X tailscale.com/version.longStamp=${VERSION_LONG} \
 -X tailscale.com/version.gitCommitStamp=${VERSION_GIT_HASH} \
 -w -s"
 
-mkdir -p "$REPO_ROOT/dist"
+mkdir -p "$OUT"
 
 # CGO_ENABLED=0 produces a self-contained binary with no NDK requirement.
 # The upstream author builds with cgo+NDK; cgo=0 builds cleanly for arm64 and
@@ -89,7 +128,7 @@ build_arch() {
 		-tags="$BUILD_TAGS" \
 		-ldflags="$LDFLAGS" \
 		-o "$WORKDIR/tailscaled.$ARCH" \
-		-trimpath ./cmd/tailscaled
+		-buildvcs=false -trimpath ./cmd/tailscaled
 
 	# Sanity check: must be an Android ELF, not a host binary.
 	file "$WORKDIR/tailscaled.$ARCH" | grep -q 'ELF' || {
@@ -97,9 +136,9 @@ build_arch() {
 	file "$WORKDIR/tailscaled.$ARCH" | grep -q 'linker6\|linker' || {
 		echo "!! $ARCH: not an Android-linked binary" >&2; exit 1; }
 
-	tar -czf "$REPO_ROOT/dist/tailscale_${SHORT}_${ARCH}.tgz" \
+	tar --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=0755 -czf "$OUT/tailscale_${SHORT}_${ARCH}.tgz" \
 		-C "$WORKDIR" --transform="s/tailscaled.${ARCH}/tailscaled/" "tailscaled.${ARCH}"
-	echo "    -> dist/tailscale_${SHORT}_${ARCH}.tgz ($(du -h "$REPO_ROOT/dist/tailscale_${SHORT}_${ARCH}.tgz" | cut -f1))"
+	echo "    -> dist/tailscale_${SHORT}_${ARCH}.tgz ($(du -h "$OUT/tailscale_${SHORT}_${ARCH}.tgz" | cut -f1))"
 }
 
 build_arch arm64
@@ -116,7 +155,8 @@ if [ "$WITH_ARM" -eq 1 ]; then
 	build_arch arm
 fi
 
-cd "$REPO_ROOT/dist"
+go mod verify
+cd "$OUT"
 sha256sum tailscale_${SHORT}_*.tgz > SHA256SUMS
 
 # Machine-readable "what is current" pointer.
@@ -133,6 +173,8 @@ cat > latest.json <<JSON
   "tag": "v${SHORT}-android",
   "longVersion": "${VERSION_LONG}",
   "gitCommit": "${VERSION_GIT_HASH}",
+  "archiveSHA256": "$(sha256sum "tailscale_${SHORT}_arm64.tgz" | cut -d' ' -f1)",
+  "binarySHA256": "$(sha256sum "$WORKDIR/tailscaled.arm64" | cut -d' ' -f1)",
   "assets": {
     "arm64": "tailscale_${SHORT}_arm64.tgz"
   }
