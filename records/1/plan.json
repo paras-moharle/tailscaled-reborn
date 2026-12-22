@@ -1,0 +1,15 @@
+{
+  "TimestampExpires": "2027-01-05T15:36:09.637861+00:00",
+  "Version": "1.106.7",
+  "Digest": "e7376c3cafb6dd8ba4c5d445d3853e236f7bc1d1955d6d7cdc6bdef2244bac28",
+  "Bundle": "paras-tailscaled/02000000:controller2:cli2:app2:filestore1",
+  "Reborn": "4061c88d051d2a4ca6b8df92a3acde3517dbedc0",
+  "Source": "d2641f8fb86254fe12d145ff57e6846603ef0257",
+  "Patch": 8,
+  "Evidence": "31e3473ac02ccf1b528e6fee39798c82d72f47a4b33baf45acf1ab81880ba508",
+  "Channel": "stable",
+  "Serial": 1,
+  "Revision": 1,
+  "From": null,
+  "Expires": "2027-01-19T15:36:09.637924+00:00"
+}
