@@ -36,7 +36,9 @@
 
 **[Download the latest stable release](https://github.com/paras-moharle/tailscaled-reborn/releases/latest)**
 
-Check the version on the release page before installing. For the historical module, use the [1.0.39 instructions](https://github.com/paras-moharle/tailscaled-reborn/blob/v1.0.39/README.md). The screenshots above show the new TailBridge app.
+Choose the **Full ZIP** for offline installation or recovery. The **Slim ZIP** downloads the verified engine during setup. Both include **TailBridge.apk**, which is also available separately.
+
+**Upgrading from 1.x?** Disable Reborn and reboot before installing the Full ZIP. Keep the existing module installed to preserve enrollment. [Read the upgrade instructions](docs/install.md#upgrade-from-v1).
 
 **Tailscaled Reborn** runs the Tailscale daemon as a system service on rooted ARM64 Android phones. **TailBridge** puts your devices, files and network settings in one Android app. The module handles the connection and incoming files, so you can close the app or manage everything from [Termux](docs/usage.md).
 
