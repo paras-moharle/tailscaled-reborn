@@ -18,13 +18,13 @@ class Pipeline(unittest.TestCase):
                 discover.select(dict(r, tag_name=tag or r["tag_name"]), prior, tag, patch, rebuild, True)
 
     def test_dispatch_boundaries(self):
-        workflows = Path("tests/fixtures/workflows")
+        workflows = Path(".github/workflows")
         worker = (workflows/"engine-dispatch.yml").read_text()
         self.assertIn("github.actor == vars.REBORN_SCHEDULER_ACTOR", worker)
         self.assertIn("vars.REBORN_RECORD_BUILDS == 'enabled'", worker)
         self.assertNotIn("reproduce_seed", worker)
         self.assertIn("rebuild: false", worker)
-        build = (workflows/"build-android.yml").read_text()
+        build = (workflows/"engine-build.yml").read_text()
         for gate in ['cmp "dist/$archive"', 'builder/release.py "$verify"', "builder/fixtures/check-state.sh"]:
             self.assertLess(build.index(gate), build.index("actions/upload-artifact@"))
         for name, environment in [("engine-asset","engine-canary"),("promote-engine","engine-stable")]:
@@ -62,7 +62,7 @@ class Pipeline(unittest.TestCase):
             self.assertEqual(list(root.iterdir()),[approval])
 
     def test_engine_build_is_unprivileged(self):
-        y=Path("tests/fixtures/workflows/build-android.yml").read_text()
+        y=Path(".github/workflows/engine-build.yml").read_text()
         self.assertIn("python3 -B -m builder.qualify",y)
         self.assertIn("persist-credentials: false",y)
         self.assertNotIn("id-token: write",y)

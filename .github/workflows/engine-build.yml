@@ -29,8 +29,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Load the single reviewed module identity
-        run: cp ../builder/release.json builder/release.json
+      - name: Assemble isolated qualification sources from the checked-out commit
+        working-directory: .
+        run: bash builder/prepare-engine-ci.sh
       - name: Verify external discovery policy offline
         run: node --test builder/scheduler/worker.test.mjs
       - id: source

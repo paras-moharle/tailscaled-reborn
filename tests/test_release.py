@@ -86,8 +86,8 @@ class Release(unittest.TestCase):
 
     def test_workflow_contract(self):
         # Static assertions only. No GitHub Actions jobs are dispatched here.
-        workflow = (Path(__file__).parents[1]/"tests/fixtures/workflows/build-android.yml").read_text()
-        watch = (Path(__file__).parents[1]/"tests/fixtures/workflows/watch-upstream.yml").read_text()
+        workflow = (Path(__file__).parents[1]/".github/workflows/engine-build.yml").read_text()
+        watch = (Path(__file__).parents[1]/".github/workflows/engine-watch.yml").read_text()
         for text in [workflow, watch]:
             for forbidden in ["contents: write", "actions: write", "git push", "gh release", "secrets."]:
                 self.assertNotIn(forbidden, text)
@@ -177,7 +177,7 @@ class Release(unittest.TestCase):
     def test_receipt_gate_with_fake_github(self):
         import subprocess
         import textwrap
-        workflow = (Path(__file__).parents[1]/"tests/fixtures/workflows/engine-receipt.yml").read_text()
+        workflow = (Path(__file__).parents[1]/".github/workflows/engine-receipt.yml").read_text()
         self.assertNotIn("uses:", workflow)
         self.assertIn("github.event.workflow_run.triggering_actor.login", workflow)
         self.assertIn("github.event.workflow_run.head_repository.full_name", workflow)
@@ -198,7 +198,7 @@ class Release(unittest.TestCase):
         source = "a"*40
         actor = dict(login="scheduler[bot]")
         repo = "example/project"
-        trigger = "tests/fixtures/workflows/engine-dispatch.yml"
+        trigger = ".github/workflows/engine-dispatch.yml"
         run = dict(path=trigger, actor=actor, triggering_actor=actor, run_attempt=1,
                    status="completed", conclusion="success", head_repository=dict(full_name=repo),
                    head_branch="main", head_sha=source)
