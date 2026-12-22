@@ -68,7 +68,8 @@ jobs:
           echo "$DIGEST  tailscaled-arm64" | sha256sum -c -
           if ! gh api "$repo/releases/tags/engine-$DIGEST" --silent 2>/dev/null; then
             gh release create "engine-$DIGEST" tailscaled-arm64 --target "$source" --repo "$GITHUB_REPOSITORY" \
-            --prerelease --latest=false --title "$NAME" --notes "Engine asset only. Stable eligibility requires signed Reborn metadata."
+            --prerelease --latest=false --title "Tailscale $VERSION for Android (ARM64)" \
+            --notes "Integrated engine for Tailscaled Reborn. TailBridge and the Reborn CLI verify signed update metadata before installation. For a new installation, use the full module from the latest stable release."
           fi
           gh api "$repo/releases/tags/engine-$DIGEST" | jq -e --arg digest "sha256:$DIGEST" '
             .immutable and (.draft == false) and .prerelease and (.assets|length)==1 and
