@@ -2,7 +2,7 @@
 
 [Project home](../README.md) · [All handbooks](README.md) · [CLI](usage.md)
 
-**Production distribution is pending.** If the app reports that no update source is configured, reinstalling the app will not enable it.
+The signed engine channel is live. It requires a module with the trusted update controller and its initial verification metadata. If the app reports no configured source, check the module version. Reinstalling the app alone cannot enable engine updates.
 
 ## What gets updated?
 

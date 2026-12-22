@@ -29,7 +29,7 @@ New to Reborn? Read [installation and migration](install.md) before changing the
 | Task | Start here |
 | --- | --- |
 | Build locally | [Source and verification](build.md) |
-| Report a vulnerability | [Security](../SECURITY.md) |
+| Report a vulnerability | [Security](SECURITY.md) |
 | Check provenance | [Credits](credits.md) |
 
 [Project overview](../README.md) · [Version history](../CHANGELOG.md)
