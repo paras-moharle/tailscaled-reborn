@@ -1,10 +1,10 @@
 # Changelog
 
-[Project home](README.md) · [Handbooks](docs/README.md) · [Upgrade instructions](docs/install.md#upgrade-from-v1)
+[Project home](README.md) · [Handbooks](docs/README.md) · [Upgrade instructions](docs/install.md#if-a-module-is-already-installed)
 
 ## 2.0.0 — Unreleased
 
-This release brings file transfers, remote folders and network controls together in TailBridge. The root module continues to run the connection and receive files independently of the app.
+TailBridge now manages file transfers, remote folders and network settings in one Android app. The rooted service maintains the Tailscale connection and receives files even if you skip the app.
 
 On install and upgrade, use Volume Up to install or update TailBridge and Volume Down to leave the app untouched. The installer remembers your choice.
 
@@ -35,7 +35,7 @@ On install and upgrade, use Volume Up to install or update TailBridge and Volume
 
 - Stream file contents using bounded buffers. Check the source revision during remote operations and report interruptions rather than silently retrying uncertain deliveries.
 - Preserve separate outcomes for each recipient. Sender acceptance alone cannot confirm that the recipient opened or saved a file.
-- Correct remote file handling by supplying explicit media types and opening Android’s chooser. A device test confirmed the updated Drive behavior.
+- Pass the file type to Android so the chooser lists compatible apps for remote files.
 
 ### Security and updates
 
@@ -44,18 +44,17 @@ On install and upgrade, use Volume Up to install or update TailBridge and Volume
 
 ### Upgrade notes
 
-ARM64 is required. **Disable the installed module and reboot before upgrading in place.** Removing a previous release can erase enrollment. Read the [migration guide](docs/install.md#upgrade-from-v1) for package identity, permissions and backup instructions.
+This release requires rooted ARM64 Android. Finish transfers before updating.
 
-Standalone desktop integrations and the web client are retired. Use a supported Tailscale client on the computer.
+- **Upgrading from 1.x** — Disable Reborn and reboot first. Install over the disabled module, enable it and reboot again. Removing the old module can erase enrollment.
+- **Updating a current installation** — Leave Reborn enabled, install the compatible ZIP directly and reboot once.
+- **Replacing the legacy companion** — TailBridge now uses `com.tailbridge`. Keep the old app until you verify the new one. Reauthorize folder access and notifications as needed. Android stores each app’s private data separately.
 
-### Release readiness
+Read the [migration guide](docs/install.md#upgrade-from-v1) before updating. Desktop integrations, the Web Client and the manual netfilter override have been retired.
 
-| Area | Status |
-| --- | --- |
-| Taildrive | Browsing demonstrated between a OnePlus Nord 3 and an Arch Linux computer. Other platform combinations still need device testing. |
-| Received files | The updated Android folder access and deletion flow awaits physical confirmation. |
-| ARM64 engine | Independent builds reproduced the approved digest. |
-| Distribution | Production trust, signing and release approval are pending. |
+### Availability
+
+The [current stable release](https://github.com/paras-moharle/tailscaled-reborn/releases/latest) remains available. Signed packages for this version are pending upgrade testing and verification of the engine update channel.
 
 ---
 

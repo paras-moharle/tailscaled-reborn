@@ -2,7 +2,7 @@
 
 <p align="center">
   <strong>Tailscale for rooted Android.</strong><br>
-  Send files with Taildrop, browse your computer with Taildrive and keep your phone connected in the background.
+  Transfer files with Taildrop, browse remote folders with Taildrive and manage your connection from TailBridge or Termux.
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="#install-and-connect">Install</a> ·
-  <a href="docs/install.md#upgrade-from-v1">Upgrade</a> ·
+  <a href="docs/install.md#if-a-module-is-already-installed">Upgrade</a> ·
   <a href="docs/guides/taildrop/README.md">Taildrop</a> ·
   <a href="docs/guides/taildrive/README.md">Taildrive</a> ·
   <a href="docs/usage.md">CLI</a> ·
@@ -32,9 +32,11 @@
 
 <p align="center"><sub>Home · Devices · Share · Drive · Network<br>Select a screen to enlarge. Captured on Android with identifying details removed or renamed.</sub></p>
 
-## Meet Tailscaled Reborn
+## Overview
 
-Send a folder of photos to your laptop. Open a PDF from your home computer on the train. Leave the phone in your pocket while it receives a file.
+**[Download the latest stable release](https://github.com/paras-moharle/tailscaled-reborn/releases/latest)**
+
+The screenshots and guides on this branch describe the upcoming release. For the current stable package, follow the [1.0.39 instructions](https://github.com/paras-moharle/tailscaled-reborn/blob/v1.0.39/README.md).
 
 **Tailscaled Reborn** runs the Tailscale daemon as a system service on rooted ARM64 Android phones. **TailBridge** puts your devices, files and network settings in one Android app. The module handles the connection and incoming files, so you can close the app or manage everything from [Termux](docs/usage.md).
 
@@ -69,11 +71,15 @@ Open a document on your computer from your phone without sending it first. Try o
 
 ## Install and connect
 
-**This release is in development.** Wait for a signed module ZIP before installing. [Published packages](https://github.com/paras-moharle/tailscaled-reborn/releases) have their own instructions.
+Finish transfers and wait for any engine update to complete. Keep a copy of your last working Full ZIP.
 
-> [!IMPORTANT]
-> **Updating Reborn?** For a compatible installation, flash the ZIP directly and reboot once. Finish transfers first. Moving from a [legacy module](docs/install.md#upgrade-from-v1)? Disable it and reboot before upgrading in place. Uninstalling can erase your login.
+| Installed module | Upgrade procedure |
+| --- | --- |
+| [Legacy Reborn (1.x)](docs/install.md#upgrade-from-v1) | **Disable the module and reboot first.** Install the new ZIP over the disabled module, enable Reborn and reboot again. |
+| [Current Reborn](docs/install.md#if-a-module-is-already-installed) | Leave the module enabled. Install the compatible ZIP directly and reboot once. |
 
+> [!WARNING]
+> Do not uninstall the legacy module. Its uninstaller can erase your Tailscale enrollment.
 
 | Requirement | Details |
 | --- | --- |
@@ -85,7 +91,7 @@ Choose **Full** for most installations. It includes the engine and works offline
 
 ### First boot
 
-1. Verify the signed release ZIP and its checksum. In the manager, choose **Modules → Install from storage** and select **Full**.
+1. Check the ZIP against the SHA-256 checksum published with its release. In the manager, choose **Modules → Install from storage** and select **Full**.
 2. When prompted, press **Volume Up** to install TailBridge or **Volume Down** to skip it. Skipping leaves an installed app untouched. Check that Reborn is enabled and reboot.
 3. Open TailBridge, allow root and check the account. Sign in only if needed. Confirm a known computer is reachable under **Devices**.
 
@@ -136,4 +142,4 @@ Built on [Tailscale](https://github.com/tailscale/tailscale) and descended from 
 
 Project code is distributed under the [BSD 3-Clause license](LICENSE). Dependencies and bundled assets retain their own terms.
 
-[Back to the overview](#meet-tailscaled-reborn)
+[Back to the overview](#overview)

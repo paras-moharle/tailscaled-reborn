@@ -2,7 +2,7 @@
 
 [Project home](../README.md) · [All handbooks](README.md)
 
-**This release is in development.** These instructions describe the intended signed release. Keep a way to recover locally without Tailscale. A module can affect boot and networking.
+**These instructions cover the upcoming release.** For the current stable package, see the [1.0.39 installation instructions](https://github.com/paras-moharle/tailscaled-reborn/blob/v1.0.39/README.md). Keep a way to recover locally without Tailscale. A module can affect boot and networking.
 
 ## Check compatibility
 
@@ -38,7 +38,14 @@ Volume Down leaves any installed app alone and remembers the preference. A later
 
 ## Upgrade from v1
 
-**Upgrade the module in place.** Older uninstallers can erase enrollment. Keep the module ID `paras-tailscaled`. Finish queued transfers first. If the installer refuses to stop an unknown process, stop and review the error rather than deleting state.
+**Disable the legacy module before installing the update.** Stopping the daemon alone can leave the receiver and supervisor running. Do not remove the module. Its uninstaller can erase enrollment.
+
+1. Finish transfers and save the previous Full ZIP for recovery.
+2. Disable Reborn in your root manager and reboot. Leave the disabled module installed.
+3. Install the new Full ZIP over the existing `paras-tailscaled` module. Choose whether to install TailBridge when prompted.
+4. Confirm that Reborn is enabled and reboot again. Run `reborn doctor` from a root shell.
+
+If the installer still detects an active service, stop and investigate. Preserve the existing state.
 
 The root module owns enrollment. Verify your existing identity, devices, routes, DNS and receiving folder after reboot. If the account is missing, investigate before logging in again.
 
