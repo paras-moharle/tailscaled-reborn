@@ -55,7 +55,10 @@ func key(path string) signature.Signer {
 	st, e := os.Lstat(path)
 	check(e)
 	need(st.Mode().Perm()&0077 == 0, "private key permissions")
-	p, rest := pem.Decode(read(path, 4096))
+	return signer(read(path, 4096))
+}
+func signer(raw []byte) signature.Signer {
+	p, rest := pem.Decode(raw)
 	need(p != nil && p.Type == "PRIVATE KEY" && len(rest) == 0, "expected PKCS8")
 	k, e := x509.ParsePKCS8PrivateKey(p.Bytes)
 	check(e)
@@ -67,9 +70,17 @@ func key(path string) signature.Signer {
 }
 func root(args []string) {
 	need(len(args) >= 5, "root PUBLIC_DIR PREVIOUS_ROOT_OR_DASH OUT SIGNER1 SIGNER2 [additional signers]")
-	r := m.Root(time.Now().UTC().Add(365 * 24 * time.Hour))
+	r, old := proposal(args[0], args[1], time.Now().UTC().Add(365*24*time.Hour))
+	for _, path := range args[3:] {
+		_, e := r.Sign(key(path))
+		check(e)
+	}
+	finalize(r, old, args[2])
+}
+func proposal(pubDir, previous string, expiry time.Time) (*m.Metadata[m.RootType], *trustedmetadata.TrustedMetadata) {
+	r := m.Root(expiry)
 	for _, name := range []string{"root1", "root2", "root3", "targets", "snapshot", "timestamp"} {
-		p, _ := pem.Decode(read(filepath.Join(args[0], name+".pub"), 4096))
+		p, _ := pem.Decode(read(filepath.Join(pubDir, name+".pub"), 4096))
 		need(p != nil, "invalid public key")
 		pub, e := x509.ParsePKIXPublicKey(p.Bytes)
 		check(e)
@@ -86,16 +97,15 @@ func root(args []string) {
 	r.Signed.Roles["root"].Threshold = 2
 	need(len(r.Signed.Keys) == 6, "role keys must be distinct")
 	var old *trustedmetadata.TrustedMetadata
-	if args[1] != "-" {
+	if previous != "-" {
 		var e error
-		old, e = trustedmetadata.New(read(args[1], 1<<20))
+		old, e = trustedmetadata.New(read(previous, 1<<20))
 		check(e)
 		r.Signed.Version = old.Root.Signed.Version + 1
 	}
-	for _, path := range args[3:] {
-		_, e := r.Sign(key(path))
-		check(e)
-	}
+	return r, old
+}
+func finalize(r *m.Metadata[m.RootType], old *trustedmetadata.TrustedMetadata, path string) {
 	b, e := r.ToBytes(false)
 	check(e)
 	_, e = trustedmetadata.New(b)
@@ -104,7 +114,10 @@ func root(args []string) {
 		_, e = old.UpdateRoot(b)
 		check(e)
 	}
-	out, e := os.OpenFile(args[2], os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	writeNew(path, b)
+}
+func writeNew(path string, b []byte) {
+	out, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	check(e)
 	_, e = out.Write(b)
 	check(e)
@@ -153,6 +166,8 @@ func main() {
 	switch os.Args[1] {
 	case "bundle":
 		fmt.Println(update.Bundle)
+	case "root-plan", "root-sign", "root-join":
+		ceremony(os.Args[1], args)
 	case "root":
 		root(args)
 	case "rotate":

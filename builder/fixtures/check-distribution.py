@@ -1,6 +1,7 @@
 """Offline integration check. All keys are generated in a temporary private directory."""
 from pathlib import Path
 import json
+from datetime import datetime, timedelta, timezone
 import os
 import shutil
 import subprocess
@@ -9,7 +10,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-from builder import feed
+from builder import feed, renew_timestamp
 from builder.promote import digest, plan, stage
 
 HELPER = ROOT/"next/helper"
@@ -25,7 +26,46 @@ def keys(d):
         key = d/(name+".pem")
         run("openssl","genpkey","-algorithm","ED25519","-out",key)
         run("openssl","pkey","-in",key,"-pubout","-out",d/(name+".pub"))
+    # Restore an encrypted copy with a disposable password supplied over a pipe.
+    password = os.urandom(32).hex().encode() + b"\n"
+    run("openssl","pkcs8","-topk8","-in",d/"root1.pem","-v2","aes-256-cbc",
+        "-iter","600000","-passout","stdin","-out",d/"encrypted.pem",input=password)
+    shutil.copyfile(d/"encrypted.pem",d/"restored.pem")
+    run("openssl","pkey","-in",d/"restored.pem","-passin","stdin","-pubout",
+        "-out",d/"restored.pub",input=password)
+    assert digest(d/"restored.pub")==digest(d/"root1.pub")
     return [d/"root1.pem",d/"root2.pem"]
+
+
+def ceremony(tool, directory, previous, out, signers):
+    expiry = (datetime.now(timezone.utc) + timedelta(days=365)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+    common = [directory, previous, expiry]
+    draft = directory/"unsigned.json"
+    run(tool, "root-plan", *common, draft)
+    pin = digest(draft)
+    def reject(*args, **kwargs):
+        try:
+            run(tool, *args, **kwargs)
+        except subprocess.CalledProcessError:
+            return
+        raise AssertionError("invalid ceremony accepted")
+    signatures = []
+    for index, signer in enumerate(signers):
+        sig = directory/f"root-{index}.sig"
+        with signer.open("rb") as secret:
+            run(tool, "root-sign", *common, pin, sig, stdin=secret)
+        signatures.append(sig)
+    reject("root-sign", *common, "0"*64, directory/"wrong.sig", input=signers[0].read_bytes())
+    reject("root-sign", *common, pin, directory/"wrong.sig", input=(directory/"targets.pem").read_bytes())
+    join = ["root-join", *common, pin, out]
+    reject(*join, signatures[0], signatures[0])
+    if previous != "-":
+        reject(*join, *signatures[:2])
+        reject(*join, *signatures[2:])
+    assert not out.exists()
+    run(tool, *join, *signatures)
+    reject(*join, *signatures)
+    print("Separate root signers verified",out.name,flush=True)
 
 
 def main(tmp, candidates):
@@ -34,7 +74,7 @@ def main(tmp, candidates):
     k=tmp/"k"
     signers=keys(k)
     root=tmp/"1.root.json"
-    run(tool,"root",k,"-",root,*signers)
+    ceremony(tool,k,"-",root,signers)
     initial=tmp/"initial"
     with initial.open("wb") as f:
         run(tool,"bootstrap",root,stdout=f)
@@ -88,7 +128,7 @@ def main(tmp, candidates):
     k=tmp/"next"
     new=keys(k)
     rotation=tmp/"2.root.json"
-    run(tool,"root",k,root,rotation,*signers,*new)
+    ceremony(tool,k,root,rotation,signers+new)
     rotated=tmp/"rotated"
     with rotated.open("wb") as file:
         run(tool,"rotate",f["stable"],rotation,stdout=file)
@@ -107,13 +147,22 @@ def main(tmp, candidates):
             assert not delta.exists()
         else:
             raise AssertionError("invalid renewal")
-    run(tool,"renew",renewed,pin,k/"timestamp.pem",delta)
+    for bad, now in [("0"*64,None),(pin,datetime.now(timezone.utc)+timedelta(days=8))]:
+        try:
+            renew_timestamp.renew(tool,renewed,bad,k/"timestamp.pem",delta,now)
+        except ValueError:
+            assert not delta.exists()
+        else:
+            raise AssertionError("unsafe scheduled renewal")
+    assert renew_timestamp.renew(tool,renewed,pin,k/"timestamp.pem",delta)=="staged"
     assert {str(x.relative_to(delta)) for x in delta.rglob("*") if x.is_file()} == {"floor.json","metadata/timestamp.json"}
     # Replay the timestamp-only delta against the now-current authorization.
     # A new signature must not silently buy an additional window.
     current=tmp/"after-renewal"
     shutil.copytree(renewed,current,ignore=shutil.ignore_patterns("targets"))
     shutil.copytree(delta,current,dirs_exist_ok=True)
+    assert renew_timestamp.renew(tool,current,digest(current/"floor.json"),tmp/"missing-key",tmp/"unused")=="current"
+    assert not (tmp/"unused").exists()
     try:
         run(tool,"renew",current,digest(current/"floor.json"),k/"timestamp.pem",tmp/"duplicate")
     except subprocess.CalledProcessError:
@@ -133,6 +182,21 @@ def main(tmp, candidates):
             commit=feed.prepare(delta,base)
             snap=tmp/f"feed-{i}"
             feed.verify(commit,base,snap)
+            if i == 0:
+                for n, target in enumerate([next((delta/"records").glob("*/plan.json")),
+                                             next((delta/"records").glob("engine-*.json"))]):
+                    original_record = target.read_bytes()
+                    tampered = json.loads(original_record)
+                    tampered["Reborn"] = "0"*40
+                    target.write_text(json.dumps(tampered))
+                    try:
+                        feed.verify(feed.prepare(delta,base),base,tmp/f"rejected-{n}")
+                    except ValueError as exc:
+                        assert str(exc) in ("approval identity mismatch","missing stable receipt")
+                    else:
+                        raise AssertionError("altered operator record accepted")
+                    finally:
+                        target.write_bytes(original_record)
             shutil.copytree((delta if (delta/"targets").exists() else renewed)/"targets",snap/"targets")
             snapshots.append(snap)
             base=commit

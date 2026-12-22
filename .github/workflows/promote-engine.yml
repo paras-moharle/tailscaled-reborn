@@ -1,0 +1,82 @@
+name: Promote signed stable engine
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Reviewed engine-staging commit SHA
+        required: true
+        type: string
+      parent:
+        description: Current updates SHA or first for bootstrap
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: reborn-engine-promotion
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.repository == 'paras-moharle/tailscaled-reborn' && github.ref == 'refs/heads/main' && github.actor == 'paras-moharle' && github.triggering_actor == github.actor && vars.REBORN_PROMOTION == 'enabled' && github.event_name == 'workflow_dispatch' && !endsWith(github.actor, '[bot]') && !endsWith(github.triggering_actor, '[bot]') && github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: builder/go.mod
+          cache: false
+      - name: Verify the immutable asset and the proposed metadata with the pinned reader
+        env:
+          NEXT: ${{ inputs.commit }}
+          BASE: ${{ inputs.parent }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$NEXT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$BASE" == first || "$BASE" =~ ^[0-9a-f]{40}$ ]]
+          test -s builder/root.json
+          git fetch --no-tags --depth=2 "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/engine-staging
+          test "$(git rev-parse FETCH_HEAD)" = "$NEXT"
+          python3 -B builder/feed.py verify "$NEXT" "$BASE" "$RUNNER_TEMP/feed"
+          cd "$RUNNER_TEMP/feed"
+          id=$(jq -er .Digest floor.json)
+          [[ "$id" =~ ^[0-9a-f]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/engine-$id" | jq -e '.immutable and (.draft == false)'
+          tag=$(jq -er '"qualified/engine-v"+.Upstream+"-r"+(.Qualification.Patch|tostring)' floor.json)
+          [[ "$tag" =~ ^qualified/engine-v[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]*$ ]]
+          oid=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$oid" | jq -e --arg tag "$tag" --arg sha "$(jq -er .Qualification.Reborn floor.json)" '
+            .tag==$tag and .object.type=="commit" and .object.sha==$sha'
+          mkdir targets
+          curl -q --proto '=https' --proto-redir '=https' --max-time 180 --max-filesize 100663296 -fsSL             "https://github.com/$GITHUB_REPOSITORY/releases/download/engine-$id/tailscaled-arm64"             -o "targets/$id.tailscaled-arm64"
+          cd "$GITHUB_WORKSPACE/next/helper"
+          export REBORN_TEST_FEEDS="$RUNNER_TEMP/feed" REBORN_TEST_ROOT="$GITHUB_WORKSPACE/builder/root.json"
+          go test -count=1 -run '^TestSignedDistribution$' ./update
+  activate:
+    needs: verify
+    if: github.repository == 'paras-moharle/tailscaled-reborn' && github.ref == 'refs/heads/main' && github.actor == 'paras-moharle' && github.triggering_actor == github.actor && vars.REBORN_PROMOTION == 'enabled'
+    environment: engine-stable
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Advance one reviewed ref without executing candidate code
+        env:
+          NEXT: ${{ inputs.commit }}
+          BASE: ${{ inputs.parent }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY/git"
+          test "$(gh api "$repo/ref/heads/engine-staging" --jq .object.sha)" = "$NEXT"
+          test "$(gh api "$repo/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          if [[ "$BASE" == first ]]; then
+            gh api -X POST "$repo/refs" -f ref=refs/heads/updates -f sha="$NEXT"
+          else
+            test "$(gh api "$repo/ref/heads/updates" --jq .object.sha)" = "$BASE"
+            gh api -X PATCH "$repo/refs/heads/updates" -f sha="$NEXT" -F force=false
+          fi
