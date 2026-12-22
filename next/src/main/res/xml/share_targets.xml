@@ -1,0 +1,6 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="com.paras.tailbridge.ShareActivity">
+        <data android:mimeType="*/*" />
+        <category android:name="com.tailbridge.TAILDROP" />
+    </share-target>
+</shortcuts>

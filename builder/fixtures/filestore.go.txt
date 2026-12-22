@@ -1,0 +1,73 @@
+// Build against each pinned upstream. Never pass an installed state path.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"tailscale.com/ipn"
+	"tailscale.com/ipn/store"
+	"tailscale.com/tailcfg"
+	"tailscale.com/types/key"
+	"tailscale.com/types/persist"
+)
+
+func check(ok bool) {
+	if !ok {
+		panic("synthetic state invariant")
+	}
+}
+func main() {
+	path, mode := os.Args[1], os.Args[2]
+	s, err := store.NewFileStore(func(string, ...any) {}, path)
+	check(err == nil)
+	put := func(k ipn.StateKey, b []byte) { check(s.WriteState(k, b) == nil) }
+	get := func(k ipn.StateKey) []byte { b, e := s.ReadState(k); check(e == nil); return b }
+	if mode == "old" {
+		machine := key.NewMachine()
+		b, e := machine.MarshalText()
+		check(e == nil)
+		put(ipn.MachineKeyStateKey, b)
+		profiles := map[ipn.ProfileID]ipn.LoginProfile{}
+		for i, id := range []ipn.ProfileID{"aa01", "bb02"} {
+			name := "fixture-" + string(id)
+			user := tailcfg.UserProfile{ID: tailcfg.UserID(i + 1), LoginName: name}
+			node := tailcfg.StableNodeID(name)
+			k := ipn.StateKey("profile-" + string(id))
+			profiles[id] = ipn.LoginProfile{ID: id, Key: k, Name: name, UserProfile: user, NodeID: node}
+			p := ipn.NewPrefs()
+			p.Hostname = name
+			p.CorpDNS = i == 0
+			p.WantRunning = true
+			p.Persist = &persist.Persist{PrivateNodeKey: key.NewNode(), NodeID: node, UserProfile: user}
+			put(k, p.ToBytes())
+		}
+		b, e = json.Marshal(profiles)
+		check(e == nil)
+		put(ipn.KnownProfilesStateKey, b)
+		put(ipn.CurrentProfileStateKey, []byte("profile-aa01"))
+		put("unknown-field", []byte("preserve"))
+		return
+	}
+	var machine key.MachinePrivate
+	check(machine.UnmarshalText(get(ipn.MachineKeyStateKey)) == nil && !machine.IsZero())
+	var profiles map[ipn.ProfileID]ipn.LoginProfile
+	check(json.Unmarshal(get(ipn.KnownProfilesStateKey), &profiles) == nil && len(profiles) == 2)
+	check(string(get(ipn.CurrentProfileStateKey)) == "profile-aa01")
+	for id, lp := range profiles {
+		p := ipn.NewPrefs()
+		check(ipn.PrefsFromBytes(get(lp.Key), p) == nil)
+		check(id == lp.ID && p.Persist != nil && !p.Persist.PrivateNodeKey.IsZero() && p.Persist.NodeID == lp.NodeID && lp.NodeID != "" && p.Persist.UserProfile.ID == lp.UserProfile.ID && p.Persist.UserProfile.LoginName == lp.Name)
+		check(p.Hostname == lp.Name && p.WantRunning && p.CorpDNS == (id == "aa01"))
+		if mode == "new" {
+			p.ShieldsUp = true
+			put(lp.Key, p.ToBytes())
+		} else {
+			check(p.ShieldsUp)
+		}
+	}
+	if mode == "new" {
+		put("new-field", []byte("retained"))
+	}
+	check(bytes.Equal(get("new-field"), []byte("retained")) && string(get("unknown-field")) == "preserve")
+}

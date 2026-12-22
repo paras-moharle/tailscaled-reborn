@@ -72,7 +72,7 @@ export TS_MOD_PROP="${TS_MOD_DIR}/module.prop"
 export TS_LATEST_URL="${TS_LATEST_URL:-https://raw.githubusercontent.com/paras-moharle/tailscaled-reborn/main/tailscale-latest.json}"
 
 # Set path environment for busybox & other.
-export PATH="${TS_DIR}/bin:${TS_DIR}/scripts:/data/adb/magisk:/data/adb/ksu/bin:$PATH:/system/bin:${TS_MOD_DIR}/system/bin"
+export PATH="${TS_DIR}/bin:${TS_DIR}/scripts:/data/adb/magisk:/data/adb/ksu/bin:/data/adb/ap/bin:$PATH:/system/bin:${TS_MOD_DIR}/system/bin"
 export HOME="/data/adb/tailscale/" # Because tailscaled will write log to $HOME
 
 # tailscaled inherits TMPDIR from whoever started it. Start it once from an app
@@ -147,7 +147,7 @@ TS_MODULE_STATE_FILE="${TS_RUN_DIR}/module.state"
 ts_module_desc() {
 	case "$1" in
 	running)
-		if busybox pgrep -f '/tailscale/scripts/tailscaled.receive' >/dev/null 2>&1; then
+		if ts_owned "$TS_DIR/receiver.owner" >/dev/null 2>&1; then
 			printf '[ ✔ tailscaled running · Taildrop ready ] '
 		else
 			printf '[ ✔ tailscaled running · receiver down ] '
@@ -296,7 +296,8 @@ CURRENT_TIME=$(date +"%H:%M:%S" 2>/dev/null || echo "--:--:--")
 # ---------------------------------------------------------------------------
 # The tailscaled binary is static and never updates itself, so without this it
 # drifts behind upstream and Tailscale's own health check nags about it.
-# Set TS_UPDATE_AUTO=false in this file to opt out entirely.
+# Legacy false defaults to manual. Use reborn update policy to override.
+# Legacy true permits scheduled checks only. Installation requires explicit opt-in.
 # Where `tailscale update` fetches the v<version>-android release from. This
 # must be the repo the build workflow actually publishes to.
 export TS_UPDATE_REPO="${TS_UPDATE_REPO:-paras-moharle/tailscaled-reborn}"

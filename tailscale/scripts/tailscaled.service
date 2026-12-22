@@ -19,8 +19,8 @@
 # @desc Retrieving info from daemon, useful for inspect current running process.
 #
 # @cmd log | Logging tools
-# @sub daemon | Tailscaled daemon log (follow mode)
-# @sub service | Service operation log
+# @sub daemon | Tailscaled daemon log (sanitized events)
+# @sub service | Sanitized event summary
 # @desc View logs from tailscaled daemon, service.
 #
 # @cmd help | Show this help message
@@ -32,192 +32,144 @@ DIR=$(dirname "$(realpath "$0")")
 . "$DIR"/../settings.sh
 scripts_name=$(basename "$0")
 
-program(){
+. "$DIR/ownership.sh"
+owner="$TS_DIR/daemon.owner"
+wanted="$TS_RUN_DIR/daemon.wanted"
 
-  # logdir
-  # command
-  # pre_up
-  # pre_down
-  # post_up
-  # post_down
-
-  # log Debug "logdir ${logdir}"
-  # log Debug "command ${command}"
-  # log Debug "pre_up ${pre_up}"
-  # log Debug "pre_down ${pre_down}"
-  # log Debug "post_up ${post_up}"
-  # log Debug "post_down ${post_down}"
-
-  program_name=$(echo "$command" | awk '{print $1}' | xargs basename)
-  # The process name, not the whole command line. `pgrep -f` matches any
-  # process whose command line contains the text, so a shell that merely
-  # mentions the daemon counts as the daemon -- and a daemon that is
-  # reported as running cannot be stopped or restarted.
-  # pgrep -x matches the name exactly, which is what program_name is.
-  log_file="${logdir}/${program_name}.log"
-  pid_file="${logdir}/${program_name}.pid"
-  is_running(){
-    if PID=$(busybox pgrep -x "${program_name}"); then
-      log Info "✔ ${program_name} service is running with PID: ${PID}."
-      return 0
-    fi
-    return 1
-  }
-  start(){
-    log Info "Starting ${program_name} service."
-    if is_running; then return 0; fi 
-    if ! command -v "$program_name" > /dev/null 2>&1; then log Error "program not found: ${program_name}"; return 1; fi
-    # Not `test && mv`: on a fresh boot the log file does not exist yet, the
-    # test fails, and under `set -e` that aborted this script -- so the
-    # daemon was never started, with nothing to say why.
-    if [ -f "${log_file}" ]; then mv "${log_file}" "${log_file}.bak"; fi
-    if [ ! -z "${pre_up}" ];then $pre_up  2>&1; fi
-    # shellcheck disable=SC2086
-    nohup $command > "${logdir}/${program_name}.log" 2>&1 &
-    PID=$!
-    # log Debug "Command: ${command}"
-    sleep 3 # waiting for program really started
-    PID_INFO=$(ps -p $PID -o pid,stime | grep $PID)
-    if [ -n "$PID_INFO" ]; then
-      # shellcheck disable=SC2086
-      set -- $PID_INFO
-      pid=$1
-      stime=$2
-      log Info "✔ ${program_name} service success running with PID: ${pid}, Start time: $stime."
-      echo "$pid" > "${pid_file}"
-      if [ ! -z "${post_up}" ];then ${post_up} 2>&1; fi
-      return 0
-    else
-      log Error "No process with PID $PID found."
-      return 1
-    fi
-  }
-  stop(){
-    log Info "Stopping ${program_name} service."
-    if PID=$(busybox pgrep -x "${program_name}"); then
-      if [ ! -z "${pre_down}" ];then $pre_down  2>&1; fi
-      # Use `busybox pkill` to kill the binary with signal 15, otherwise use `killall`.
-      if busybox pkill -f -15 -e "${command}" >/dev/null 2>&1; then
-        : # Do nothing if busybox pkill is successful
-      else
-        busybox killall "${program_name}" >/dev/null 2>&1 || busybox kill -15 "$PID" >/dev/null 2>&1
-      fi
-    else
-      log Info "✘ ${program_name} service is not running."
-      [ -t 1 ] && echo "${yellow}--------------------------------------------${normal}"
-      return 0
-    fi
-    sleep 3 # wait the binary has stopped properly
-    if ! busybox pgrep -x "${program_name}" >/dev/null 2>&1; then
-      log Info "✘ ${program_name} shutting down, service is stopped."
-      log Info "✘ ${program_name} disconnected."
-      if [ ! -z "${post_down}" ];then $post_down  2>&1; fi
-      [ -t 1 ] && echo "${yellow}--------------------------------------------${normal}"
-      return 0
-    else
-      log Warning "⚠️ ${program_name} Not stopped; may still be shutting down or failed to shut down."
-      # try forcing it to shut down.
-      log Warning "⚠️ try forcing it to shut down."
-      # Use `busybox pkill` to kill the binary with signal 9, otherwise use `killall`.
-      if busybox pkill -9 "${command}"; then
-        : # Do nothing if busybox pkill is successful
-      else
-        if command -v killall >/dev/null 2>&1; then
-          killall -9 "${program_name}" >/dev/null 2>&1 || true
-        else
-          pkill -9 "${program_name}" >/dev/null 2>&1 || true
-        fi
-      fi
-      sleep 2
-      if ! busybox pgrep -x "${program_name}" >/dev/null 2>&1; then
-        log Info "✔ done, you can sleep peacefully."
-        if [ ! -z "${post_down}" ];then post_down  2>&1; fi
-        [ -t 1 ] && echo "${yellow}--------------------------------------------${normal}"
-        return 0
-      fi
-    fi
-  }
-  restart(){
-    log Info "Restarting ${program_name} service."
-    program stop 
-    sleep 0.5
-    program start
-  }
-  
-  $1
+record_wanted() {
+    printf '%s\n' "$1" > "$wanted.tmp.$$" && mv -f "$wanted.tmp.$$" "$wanted"
 }
 
-_tailscaled(){
-  logdir="${TS_DIR}/run"
-  command="${TS_DAEMON_CMD}"
-  tailscaled_up(){
-    ts_module_status running
-  }
-  tailscaled_down(){
+# A legacy daemon can survive a hot upgrade. Never assume ownership by name.
+# Refuse to race an untracked process using our exact executable.
+untracked() (
+    for pid in $(busybox pgrep -x tailscaled 2>/dev/null); do
+        path=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+        case "$path" in "$TS_BIN_DIR/tailscaled"|"$TS_BIN_DIR/tailscaled (deleted)") exit 0 ;; esac
+    done
+    exit 1
+)
+
+start_owned() {
+    [ ! -f "$TS_MOD_DIR/disable" ] || return 1
+    if existing=$(ts_owned "$owner"); then
+        [ "/proc/$existing/exe" -ef "$TS_BIN_DIR/tailscaled" ] || return 1
+    else
+        if untracked || ts_health; then
+            log Error "An untracked daemon is active. Refusing a duplicate start."
+            return 1
+        fi
+        [ -x "$TS_BIN_DIR/tailscaled" ] || return 1
+        if [ -f "$TS_LOG_FILE" ]; then mv -f "$TS_LOG_FILE" "$TS_LOG_FILE.bak" || return 1; fi
+        # TS_DAEMON_CMD is supplied by trusted module settings, never app input.
+        case "$TS_DAEMON_CMD" in tailscaled|tailscaled\ *) ;; *) return 1 ;; esac
+        set -f
+        # shellcheck disable=SC2086
+        set -- $TS_DAEMON_CMD
+        shift
+        nohup "$TS_BIN_DIR/tailscaled" "$@" 4>&- 9>&- </dev/null >>"$TS_LOG_FILE" 2>&1 &
+        child=$!
+        expected=$(stat -Lc '%d:%i' "$TS_BIN_DIR/tailscaled") || return 1
+        tries=0
+        while [ "$(stat -Lc '%d:%i' "/proc/$child/exe" 2>/dev/null)" != "$expected" ]; do
+            tries=$((tries + 1))
+            [ "$tries" -lt 20 ] || return 1
+            sleep 0.1
+        done
+        ts_record "$owner" "$child" || return 1
+    fi
+    tries=0
+    while ts_owned "$owner" >/dev/null; do
+        if ts_health; then
+            ts_module_status running
+            return 0
+        fi
+        tries=$((tries + 1))
+        [ "$tries" -lt 5 ] || break
+        sleep 1
+    done
+    log Error "Daemon did not become API-ready."
+    return 1
+}
+
+stop_owned() {
+    if existing=$(ts_owned "$owner"); then
+        if ! [ "/proc/$existing/exe" -ef "$TS_BIN_DIR/tailscaled" ]; then
+            # Activation intentionally replaced the executable before restart.
+            [ "$activation" = 1 ] || return 1
+            prior=$(sha256sum "/proc/$existing/exe") || return 1
+            prior=${prior%% *}
+            "$TS_BIN_DIR/jq" -e --arg id "$prior" '.Active==$id or .Pending==$id' "$TS_DIR/generations/state.json" >/dev/null || return 1
+        fi
+    fi
+    ts_stop "$owner" || return 1
+    if untracked || ts_health; then
+        log Error "An unowned daemon remains. Refusing to signal it."
+        return 1
+    fi
     ts_module_status stopped
-    # The daemon's own log simply stops mid-line when it dies, with nothing
-    # to say whether it crashed or was killed. Write the ending down where a
-    # person will look for it.
-    log Warning "tailscaled stopped. If this was not deliberate, the supervisor will start it again."
-  }
-  pre_up=""
-  pre_down=""
-  post_up="tailscaled_up"
-  post_down="tailscaled_down"
-  # What the user last asked for.
-  #
-  # The supervisor has to know the difference between "the daemon died" and
-  # "the user switched it off", or it would switch a deliberately stopped
-  # daemon back on. This file is that answer, and it is written here because
-  # every way of starting or stopping the daemon -- the app, the boot
-  # script, the inotify watcher, the updater -- goes through this function.
-  record_wanted() {
-    mkdir -p "${TS_RUN_DIR}" 2>/dev/null
-    echo "$1" > "${TS_RUN_DIR}/daemon.wanted" 2>/dev/null || true
-  }
+}
 
-  # Tell the app, if it is open.
-  #
-  # The app used to find out about a daemon starting or stopping by
-  # polling, which meant the screen could say "stopped" over a running
-  # daemon for as long as the poll took to notice. Being told is instant
-  # and costs nothing when the app is not running.
-  announce_state() {
-    am broadcast -a com.paras.tailbridge.action.STATE_CHANGED \
-      -p com.paras.tailbridge >/dev/null 2>&1 || true
-  }
-
-  case "$1" in
-    status)
-      program is_running
-    ;;
-    start)
-      record_wanted running
-      if ! program is_running && ! program start; then
-        log Warning "Got unfriendly response after start tailscaled !"
-        return 1
-      fi
-      announce_state
-      return 0
-    ;;
-    restart)
-      log Info "Stopping !"
-      _tailscaled stop
-      log Info "Stop success !"
-      sleep 1
-      log Info "Restarting !"
-      _tailscaled start
-      log Info "Restart success !"
-    ;;
-    stop)
-      record_wanted stopped
-      if ! program stop; then
-        log Error "Got unfriendly response after stop tailscaled !"
-        return 1
-      fi
-      announce_state
-    ;;
-  esac
+_tailscaled() {
+    if [ "$1" = status ]; then
+        ts_owned "$owner" >/dev/null && ts_health
+        return
+    fi
+    mkdir -p "$TS_RUN_DIR" || return 1
+    activation=0
+    if [ "${REBORN_LOCK_FD:-}" = 3 ] && { [ "$1" = reactivate ] || [ "$1" = update-quiesce ] || [ "$1" = update-owned ]; }; then
+        [ /proc/self/fd/3 -ef "$TS_DIR/lifecycle.lock" ] || return 1
+        exec 9>&3 3>&-
+        unset REBORN_LOCK_FD
+        activation=1
+    else
+        exec 9>>"$TS_DIR/lifecycle.lock"
+    fi
+    ts_lock 9 || { log Warning "Lifecycle operation in progress."; return 1; }
+    ts_promoted || return 1
+    if [ "$activation" = 0 ]; then
+        # The update controller already owns both locks during activation.
+        exec 4>>"$TS_DIR/transfer.lock"
+        ts_lock 4 || { log Warning "Transfers active. Lifecycle deferred."; return 75; }
+        [ ! -e "$TS_DIR/.install-pending" ] || return 1
+        ts_generation >/dev/null || { log Error "Runtime integrity or transition unresolved."; return 1; }
+        if [ "$1" = reactivate ] && [ "$(cat "$wanted" 2>/dev/null)" != stopped ]; then return 1; fi
+    fi
+    case "$1" in
+        update-owned)
+            [ "$activation" = 1 ] || return 1
+            existing=$(ts_owned "$owner") && [ "/proc/$existing/exe" -ef "$TS_BIN_DIR/tailscaled" ] || return 1 ;;
+        update-quiesce)
+            [ "$activation" = 1 ] && stop_owned || return 1 ;;
+        start) record_wanted running && start_owned || return 1 ;;
+        stop) record_wanted stopped && stop_owned || return 1 ;;
+        restart) record_wanted running && stop_owned && start_owned || return 1 ;;
+        recover-hang)
+            # An old probe must never restart a replacement or undo a manual stop.
+            [ ! -e "$TS_MOD_DIR/disable" ] || return 0
+            [ ! -e "$TS_DIR/.install-pending" ] || return 0
+            if [ -e "$wanted" ] && [ "$(cat "$wanted")" != running ]; then return 0; fi
+            [ -x "$TS_CLI" ] && [ -x "$TS_BIN_DIR/jq" ] && command -v timeout >/dev/null || return 1
+            IFS= read -r observed || return 1
+            [ -n "$observed" ] && [ "$(cat "$owner")" = "$observed" ] || return 0
+            ts_owned "$owner" >/dev/null || return 0
+            if ts_health; then return 0; fi
+            [ "$(cat "$owner")" = "$observed" ] || return 0
+            stop_owned && start_owned || return 1 ;;
+        recover|reactivate)
+            # Re-read intent under the lock after any racing user stop.
+            if [ -e "$wanted" ] && [ "$(cat "$wanted")" != running ]; then return 0; fi
+            if [ "$1" = reactivate ]; then stop_owned || return 1; fi
+            start_owned || return 1 ;;
+        suspend) stop_owned || return 1 ;;
+        *) return 2 ;;
+    esac
+    case "$1" in
+        start|restart|stop) rm -f "$TS_RUN_DIR/recovery.budget" ;;
+    esac
+    exec 4>&- 9>&-
+    case "$1" in update-owned|update-quiesce) return 0 ;; esac
+    am broadcast -a com.tailbridge.action.STATE_CHANGED -p com.tailbridge >/dev/null 2>&1 || true
 }
 
 status_tailscaled(){
@@ -380,23 +332,12 @@ status_tailscaled(){
   fi
 }
 _log(){
-  case "$1" in
-    service)
-      busybox less -F~ "${TS_RUN_LOG_FILE}"
-      ;;
-    daemon)
-      busybox tail -q -n +1 -F "${TS_LOG_FILE}"
-      ;;
-    *)
-      usage log
-      ;;
-  esac
-  
+    "$DIR/reborn" logs
 }
 _troubleshoot(){
   echo "${red}Not yet ready!${normal}";
   echo "${orange}Solution: ${yellow}Read the log and fix the reported error:${normal}";
-  echo "  ${green}tailscaled.service log daemon${normal}  # follow the daemon log";
+  echo "  ${green}tailscaled.service log daemon${normal}  # sanitized events";
   echo "  ${green}tailscaled.service status${normal}      # backend, login state, installed version";
   echo "  ${green}tailscaled.update check${normal}        # whether an update is available";
   echo "${orange}Then start the daemon again: ${yellow}tailscaled.service start${normal}";
@@ -503,8 +444,8 @@ EOF
 }
 
 case "$1" in
-  start)
-    _tailscaled start
+  start|recover|recover-hang|reactivate|update-owned|update-quiesce|suspend)
+    _tailscaled "$1"
     ;;
   stop)
     _tailscaled stop

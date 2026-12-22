@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 252" role="img" aria-labelledby="title">
+<title id="title">Tailscaled Reborn • TailBridge suspension bridge between two endpoints</title>
+<defs>
+<linearGradient id="night" x2="1" y2=".4"><stop stop-color="#141e36"/><stop offset=".65" stop-color="#0d101a"/><stop offset="1" stop-color="#1e1940"/></linearGradient>
+<linearGradient id="wire"><stop stop-color="#82e7ee"/><stop offset=".42" stop-color="#829fff"/><stop offset="1" stop-color="#b7a4ff"/></linearGradient>
+<clipPath id="frame"><rect width="1080" height="252" rx="32"/></clipPath>
+</defs>
+<g clip-path="url(#frame)">
+<rect width="1080" height="252" fill="url(#night)"/>
+<g fill="none" stroke="url(#wire)" stroke-width="2" opacity=".34">
+<path d="M-20 212 Q150 139 326 206 T688 199 T1110 164"/>
+<path d="M-20 227 Q150 147 326 218 T688 208 T1110 135"/>
+<path d="M-20 245 Q150 155 326 230 T688 217 T1110 107"/>
+<path d="M-20 264 Q150 163 326 242 T688 226 T1110 78"/>
+</g>
+<g transform="translate(15 2) scale(2.24)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+<path d="M26 61Q34 56 37 36Q54 66 71 36Q74 56 82 61" stroke="#829fff" stroke-width="6"/>
+<path d="M37 36V69M71 36V69" stroke="#ebf2ff" stroke-width="4"/>
+<path d="M26 61H82" stroke="#abbfff" stroke-width="4"/>
+<circle cx="26" cy="61" r="4" fill="#82e7ee"/><circle cx="82" cy="61" r="4" fill="#b7a4ff"/>
+</g>
+<text x="238" y="132" fill="#f1f3fa" font-family="DejaVu Sans,sans-serif" font-size="71" font-weight="bold" letter-spacing="-3">Tailscaled Reborn</text>
+<text x="243" y="176" fill="#b7c8ff" font-family="DejaVu Sans,sans-serif" font-size="22" letter-spacing="4">ROOTED ANDROID  /  TAILBRIDGE</text>
+</g></svg>

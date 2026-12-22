@@ -1,0 +1,16 @@
+<resources>
+    <color name="starting_surface">#090B10</color>
+    <style name="LaunchBase" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/starting_surface</item>
+        <item name="android:colorBackground">@color/starting_surface</item>
+        <item name="android:statusBarColor">@color/starting_surface</item>
+        <item name="android:navigationBarColor">@color/starting_surface</item>
+    </style>
+    <style name="TailBridgeLaunch" parent="LaunchBase" />
+    <style name="ShareWindow" parent="TailBridgeLaunch">
+        <item name="android:windowIsTranslucent">false</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
+</resources>

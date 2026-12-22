@@ -1,70 +1,41 @@
 #!/system/bin/sh
-# Remove everything this module installed.
-#
-# Stop the processes before their files disappear. Removing the directory first
-# left tailscaled itself running from a deleted inode, so uninstalling the
-# module did not actually stop Tailscale until the next reboot -- and the
-# receiver kept exporting into a tree nothing would clean up.
-kill_path() {
-    for PID in $(pgrep -f "$1" 2>/dev/null); do
-        [ "$PID" = "$$" ] && continue
-        kill "$PID" 2>/dev/null
-    done
-    sleep 1
-    for PID in $(pgrep -f "$1" 2>/dev/null); do
-        [ "$PID" = "$$" ] && continue
-        kill -9 "$PID" 2>/dev/null
-    done
-}
-
-# The supervisor first, or it restarts everything killed below.
-kill_path '/tailscale/scripts/keepalive.sh'
-kill_path '/tailscale/scripts/tailscaled.receive'
-kill_path '/tailscale/scripts/tailscaled.inotify'
-kill_path '/tailscale/bin/tailscaled'
-
-rm -rf /data/adb/tailscale
-
-# Older versions of this module moved the boot script into KernelSU's
-# "general scripts" directory. That copy is not ours any more -- the boot
-# script lives in the module directory now -- but leaving a file behind in
-# /data/adb/service.d means a script that runs after the module is gone.
-# Remove it if it is there.
-SERVICE_DIR="/data/adb/service.d"
-if [ -f "$SERVICE_DIR/tailscaled_service.sh" ]; then
-    rm -f "$SERVICE_DIR/tailscaled_service.sh"
+# Only retire the managed runtime. Enrollment, queues and companion are user data.
+set -eu
+umask 077
+TS_DIR=/data/adb/tailscale
+[ ! -L "$TS_DIR" ] || exit 1
+[ -d "$TS_DIR" ] || exit 0
+for part in adb-tailnet-v1 adb-tailnet-v1.local adb-tailnet-v1.attempt scripts scripts/ownership.sh update.lock lifecycle.lock inotify.lock backups bin settings.sh app run \
+    supervisor.owner receiver.owner daemon.owner inotify.owner; do
+    [ ! -L "$TS_DIR/$part" ] || exit 1
+done
+# A second invocation after successful removal has nothing to retire.
+if [ ! -d "$TS_DIR/scripts" ] && [ ! -e "$TS_DIR/bin" ]; then exit 0; fi
+[ -f "$TS_DIR/scripts/ownership.sh" ] || exit 1
+# shellcheck source=tailscale/scripts/ownership.sh
+. "$TS_DIR/scripts/ownership.sh"
+exec 8>>"$TS_DIR/update.lock"
+ts_lock 8 || exit 1
+[ ! -e "$TS_DIR/.install-pending" ] || exit 1
+exec 9>>"$TS_DIR/lifecycle.lock"
+ts_lock 9 || exit 1
+exec 6>>"$TS_DIR/inotify.lock"
+ts_lock 6 || exit 1
+# Reinstallation must never inherit an old boot debugging grant. The fixed
+# off operation takes only the ADB lock and checks the owned property token.
+if [ -f "$TS_DIR/adb-tailnet-v1" ] || [ -f "$TS_DIR/adb-tailnet-v1.local" ]; then
+    timeout 10 "$TS_DIR/bin/tailscaled" --reborn-adb off - >/dev/null || exit 1
+    [ ! -e "$TS_DIR/adb-tailnet-v1" ] && [ ! -e "$TS_DIR/adb-tailnet-v1.local" ] || exit 1
 fi
-
-# The supervisor has to be stopped too, or it keeps trying to restart a
-# daemon that is about to disappear.
-# Matched on the full path, so a script of the user's that happens to be
-# called keepalive.sh is not touched.
-for PID in $(pgrep -f '/tailscale/scripts/keepalive.sh' 2>/dev/null); do
-    kill -9 "$PID" 2>/dev/null
+mkdir -p "$TS_DIR/backups" "$TS_DIR/run"
+archive=$(mktemp -d "$TS_DIR/backups/removed.XXXXXXXX")
+for role in supervisor inotify receiver daemon; do
+    ts_stop "$TS_DIR/$role.owner" || exit 1
 done
-
-# Older versions ran a clipboard watcher and a keystore helper. They are
-# not part of this build, but a phone that upgraded in place can still have
-# one running, holding the socket and the keystore open. Stop them and drop
-# the helper copy the shell uid could read.
-for PID in $(pgrep -f '/tailscale/scripts/clipwatch.sh' 2>/dev/null); do
-    kill -9 "$PID" 2>/dev/null
+# Leave the ownership helper available until the final rename for safe retry.
+for part in adb-tailnet-v1.attempt app settings.sh bin scripts; do
+    if [ -e "$TS_DIR/$part" ]; then
+        mv "$TS_DIR/$part" "$archive/$part" || exit 1
+    fi
 done
-for PID in $(pgrep -f 'com.paras.tailbridge.clip.ClipStore' 2>/dev/null); do
-    kill -9 "$PID" 2>/dev/null
-done
-rm -f /data/local/tmp/tailbridge-clip.dex 2>/dev/null
-
-# TailBridge is installed as an ordinary user app by customize.sh, so removing
-# the module used to leave it behind: a launcher icon with no daemon behind it,
-# which can only ever say "grant root permission".
-#
-# Unconditionally, because deciding "is this the module that installed it?"
-# means trusting $0, and uninstall.sh is not reliably invoked with its own path.
-# If you are mid-migration between module ids, flash the new module afterwards
-# and customize.sh will install the app again.
-if pm list packages 2>/dev/null | grep -q "com.paras.tailbridge"; then
-    pm uninstall com.paras.tailbridge
-fi
-
-exit 0
+echo 'Runtime retired. Tailscale state, files and TailBridge have been retained.'

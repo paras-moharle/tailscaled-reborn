@@ -14,6 +14,7 @@
 TS_SCRIPTS="/data/adb/tailscale/scripts"
 TS_RUN_DIR="/data/adb/tailscale/run"
 
+[ ! -e /data/adb/tailscale/.install-pending ] || exit 1
 mkdir -p "$TS_RUN_DIR" 2>/dev/null
 
 # Wait for the boot to complete -- but not forever. The property is compared
@@ -37,7 +38,46 @@ sleep 5
 
 # Start the daemon, the Taildrop receiver and the supervisor that keeps them
 # alive.
-"$TS_SCRIPTS/start.sh"
+(
+    export TS_DIR=/data/adb/tailscale
+    export TS_MOD_DIR=/data/adb/modules/paras-tailscaled
+    . "$TS_SCRIPTS/ownership.sh"
+    ts_promoted
+) || exit 1
+# A same-engine refresh stages only the receiver under the manager's module.
+# Apply atomically before any service starts. Never remove a working receiver.
+promote_receiver() (
+    candidate="$1/receiver.next"
+    [ -f "$candidate" ] && [ ! -L "$candidate" ] || return 1
+    IFS= read -r expected < "$1/receiver.sha256" || return 1
+    dest="$TS_SCRIPTS/tailscaled.receive"
+    [ -f "$dest" ] && [ ! -L "$dest" ] || return 1
+    current=$(sha256sum "$dest") || return 1
+    [ "${current%% *}" != "$expected" ] || return 0
+    exec 7>>"$2/receiver.lock" 8>>"$2/receive-sweep.lock"
+    if command -v flock >/dev/null 2>&1; then
+        flock -n 1 >&7 && flock -n 1 >&8 || return 1
+    else
+        busybox flock -n 1 >&7 && busybox flock -n 1 >&8 || return 1
+    fi
+    tmp=$(mktemp "$TS_SCRIPTS/.receive.XXXXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    cp "$candidate" "$tmp" && chmod 0755 "$tmp" || return 1
+    if [ -x /system/bin/chcon ]; then
+        /system/bin/chcon u:object_r:system_file:s0 "$tmp" || return 1
+    fi
+    digest=$(sha256sum "$tmp") || return 1
+    [ "${digest%% *}" = "$expected" ] && sh -n "$tmp" && mv -f "$tmp" "$dest"
+)
+module=/data/adb/modules/paras-tailscaled
+if [ -e "$module/receiver.next" ]; then
+    promote_receiver "$module" /data/adb/tailscale ||
+        echo "Receiver update failed. Keeping the prior receiver." >>"$TS_RUN_DIR/runs.log"
+fi
+if [ -f /data/adb/tailscale/generations/state.json ]; then
+    "$TS_SCRIPTS/tailscaled.update" recover || exit 1
+fi
+"$TS_SCRIPTS/start.sh" || exit 1
 
 # Keep the daemon binary current. This runs in the background: it can take
 # minutes on a slow link, and the daemon must not wait for it. The updater

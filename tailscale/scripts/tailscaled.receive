@@ -4,21 +4,9 @@
 #
 # tailscaled.receive — pull Taildrop deliveries onto the phone and notify.
 #
-# Taildrop is push on the sender and pull on the receiver. `tailscale file cp`
-# drops a file into the phone's inbox and returns; unless something pulls it,
-# the sender is told it worked and the file goes nowhere. The app can pull it by
-# hand, but that only helps if the app happens to be open.
-#
-# This runs alongside the daemon and pulls automatically:
-#
-#   file get --wait  blocks until something arrives, so this is event-driven
-#                    rather than a poll. It is also what makes the notification
-#                    timely -- there is no interval to be late by.
-#
-# Deliveries are copied into Downloads/Tailscale so they appear in the Files app,
-# and are notified by name. A second copy is kept in the inbox because tailscale
-# refuses to overwrite: sending the same filename twice must not silently drop
-# the newer file.
+# Direct-mode files become visible by upstream final rename. For queued
+# files only LocalAPI completion and verified publication authorize deletion.
+# Never sweep the historical CLI inbox. Interrupted copies look like files.
 
 DIR=$(dirname "$(realpath "$0")")
 # shellcheck source=../settings.sh
@@ -30,34 +18,10 @@ DIR=$(dirname "$(realpath "$0")")
 # silently stop delivery notification, which is the one thing it exists to do.
 set +e
 
-INBOX="${TS_DIR}/inbox"
 DEST="${TS_TAILDROP_DIR}"
-# Where this daemon actually puts received files.
-#
-# `tailscale file get` used to copy deliveries out of a root-only inbox, which
-# is what this receiver watched. It no longer does that: the daemon delivers
-# straight into a per-user Downloads/Taildrop folder and leaves nothing to pull.
-# So the pull below finds an empty inbox while files pile up in a folder nobody
-# was watching -- every send "succeeded", nothing was announced, and the files
-# looked lost. Watch the delivery folder as well as the inbox.
 DROP_DIR="${TS_DROP_DIR:-/sdcard/Download/Taildrop}"
-
-# Names already announced, kept across restarts.
-#
-# Comparing against a per-cycle listing meant anything that arrived while the
-# receiver was not running was, on the next start, simply part of the listing
-# and therefore old -- so it was never announced. A restart silently swallowed
-# every delivery that landed during it. This file is the memory that stops that.
-_STUCK_FILE="${TS_RUN_DIR}/stuck.list"
-PIDFILE="${TS_RUN_DIR}/receive.pid"
 NOTIFY_CHANNEL="taildrop"
 
-log_line() {
-	printf '%s [Receive] %s\n' "$(date '+%F %T')" "$1" >> "${TS_RUN_LOG_FILE}"
-}
-
-# Notify by name. `cmd notification` exists on every Android 6+ device and needs
-# no app to be running, which is exactly what a background arrival requires.
 notify() {
 	# $1 = count, $2 = names. Hands the delivery to TailBridge, which can post
 	# a real notification with an "Open folder" button.
@@ -71,154 +35,71 @@ notify() {
 	names="$2"
 	first="${3:-}"
 	[ "$count" -gt 0 ] || return 0
-	am broadcast \
-		-n "com.paras.tailbridge/.ReceiveNotifier" \
-		-a "com.paras.tailbridge.RECEIVED" \
+	timeout 5 am broadcast \
+		-n "com.tailbridge/com.paras.tailbridge.ReceiveNotifier" \
+		-a "com.tailbridge.RECEIVED" \
 		--ei count "$count" \
 		--es names "$names" \
 		--es first "$first" \
 		--es dir "$DEST" >/dev/null 2>&1
 	if [ $? -ne 0 ]; then
 		# TailBridge absent or refusing. Still tell the user somehow.
-		cmd notification post -t "Taildrop: $count file(s)" \
+		timeout 3 cmd notification post -t "Taildrop: $count file(s)" \
 			-s "$NOTIFY_CHANNEL" "tag" "taildrop" \
 			"Taildrop: $count file(s)" "$names" >/dev/null 2>&1
 	fi
 }
 
 copy_out() {
-	# $1 = received file. Move it out of where it was delivered and into DEST.
-	#
-	# A move, not a copy, and that is the point. Leaving the delivered file in
-	# place is what let stale files pile up in the delivery folder for ever --
-	# and because the daemon refuses to overwrite a name that already exists
-	# there, a leftover did not merely go unannounced, it blocked every later
-	# delivery of that same filename from ever arriving. Both directories are
-	# on the same filesystem, so this is a rename.
-	[ -f "$1" ] || return 1
-	name="$(basename "$1")"
-	mkdir -p "$DEST" 2>/dev/null || return 1
-	target="${DEST}/${name}"
-	# The destination may hold a file the user has since moved or edited. That
-	# one must never be clobbered.
-	if [ -e "$target" ]; then
-		# Split the extension off the end, keeping compound suffixes whole.
-		# Splitting on the last dot alone turned "photos.tar.gz" into
-		# "photos.tar-1.gz", which is not a name anybody has.
-		ext=""
-		stem="$name"
-		for _c in .tar.gz .tar.bz2 .tar.xz .tar.zst; do
-			case "$name" in
-				*"$_c")
-					ext="$_c"
-					stem="${name%"$_c"}"
-					break
-					;;
-			esac
-		done
-		if [ -z "$ext" ]; then
-			case "$name" in
-				*.*)
-					ext=".${name##*.}"
-					stem="${name%.*}"
-					;;
-			esac
-		fi
-		# A dotfile such as ".gitignore" is all extension and no stem; it is
-		# one name, and numbering it must not produce "-1.gitignore".
-		[ -z "$stem" ] && { stem="$name"; ext=""; }
-		n=1
-		while [ -e "${DEST}/${stem}-${n}${ext}" ]; do
-			n=$((n + 1))
-		done
-		target="${DEST}/${stem}-${n}${ext}"
-	fi
-	mv -f "$1" "$target" 2>/dev/null || return 1
-	# The module runs under umask 077, and a delivery can arrive root-only.
-	# A file the user cannot open from a file manager looks lost even though
-	# it is exactly where the notification says. Best effort: emulated
-	# storage may synthesise permissions and ignore this.
-	chmod 0664 "$target" 2>/dev/null || true
-	log_line "exported ${target}"
-	echo "$target"
-}
-
-# A file we could not move out. Said once, not once per poll.
-note_stuck() {
-	_f="$1"
-	_k="$_STUCK_FILE	$(basename "$_f")"
-	if [ -f "$_STUCK_FILE" ] &&
-		printf '%s\n' "$_k" | grep -Fxq -f "$_STUCK_FILE" 2>/dev/null; then
-		return 0
-	fi
-	printf '%s\n' "$_k" >> "$_STUCK_FILE" 2>/dev/null || true
-	log_line "could not export $(basename "$_f"); still in $(dirname "$_f")"
-	notify 1 "$(basename "$_f")" ""
+    [ -f "$1" ] && [ ! -L "$1" ] && [ ! -L "$DEST" ] || return 1
+    name=${1##*/}
+    mkdir -p "$DEST" 2>/dev/null || return 1
+    published=$("$TS_BIN_DIR/tailscaled" --reborn-publish "${1%/*}" "$DEST" "$name" 5>&5 6>&6) || return 1
+    case "$published" in ""|*/*|.|..) return 1 ;; esac
+    printf '%s/%s\n' "$DEST" "$published"
 }
 
 drain() {
-	# Two places can hold a delivery, and which one is used depends on the
-	# daemon version:
-	#
-	#   INBOX     `tailscale file get` copied deliveries here on older builds.
-	#   DROP_DIR  the daemon delivers here directly on current ones.
-	#
-	# Both are swept so a daemon update cannot silently stop every notification
-	# while sends keep reporting success.
-	#
-	# Neither is a queue: the pull does not remove what it copied, and the
-	# daemon leaves what it delivered. So each directory is snapshotted first and
-	# No seen-list is needed, and keeping one is what broke resending: see the
-	# comment on sweep(). A file is unhandled exactly while it is still in the
-	# directory, and this loop moves it out.
-	mkdir -p "$INBOX" 2>/dev/null
-	chmod 0700 "$INBOX" 2>/dev/null
-
-	if [ -d "$DROP_DIR" ]; then
-		# Daemon-owned: only we may write here.
-		chmod 0771 "$DROP_DIR" 2>/dev/null
-	fi
-
-	# Kept for older daemons. Harmless and near-free on a current one.
-	timeout 60 "$TS_CLI" file get --conflict=rename "$INBOX" >/dev/null 2>&1
-
-	names=""
-	exported=""
-	first=""
-	count=0
-	# What has just been exported, as "name size" per line, so that the
-	# same delivery found in the other directory is not exported again.
-	fresh=""
-
-	# $1 = directory.
-	#
-	# Presence in the directory is the whole test. This receiver moves each
-	# file out as it exports it, so anything still sitting here has not been
-	# delivered yet, and there is nothing else to decide.
-	#
-	# It used to keep a seen-list of names already handled, and that was
-	# wrong in three separate ways:
-	#
-	#   - keyed on the name, so every later delivery of a filename that had
-	#     been seen once was skipped forever. Sending the same file twice
-	#     simply stopped working: the daemon delivered it, the receiver
-	#     ignored it, and it sat in the folder with no export and no alert.
-	#   - a snapshot taken per cycle misses anything that arrived between one
-	#     sweep and the next cycle's snapshot, which is every arrival, always.
-	#   - adding size and mtime did not fix it either, because re-sending the
-	#     same file produces the same bytes with the same timestamp. The file
-	#     was genuinely new and was still called "already seen".
-	#
-	# The daemon will not overwrite a name that is already present in the
-	# delivery folder; it holds the file until the name is free. So a file
-	# left behind there does not merely go unannounced, it also blocks the
-	# next delivery of that name from ever arriving.
+    pending=0
+    collection=ok
+    names=""
+    exported=""
+    first=""
+    count=0
+    # Only the collector emits completed, acknowledged basenames, one per
+    # line. Preserve partial-batch success even on a later transport error.
+    if [ "${COLLECT_V1:-0}" = 1 ]; then
+        if [ -L "$DEST" ] || ! mkdir -p "$DEST"; then
+            collection=storage
+        else
+            done_names=$(timeout "$((${wait_seconds:-0}+86400))" "$TS_BIN_DIR/tailscaled" \
+                --reborn-collect "$DEST" "${wait_seconds:-0}" 5>&5 6>&6) || collection=failed
+            while IFS= read -r delivered; do
+                case "$delivered" in ""|*/*|.|..|*[[:cntrl:]]*) continue ;; esac
+                count=$((count + 1))
+                [ -n "$first" ] || first="$DEST/$delivered"
+                names="${names}${names:+, }$delivered"
+                exported=$names
+            done <<RECEIPTS
+$done_names
+RECEIPTS
+        fi
+    else
+        collection=failed
+    fi
 	sweep() {
 		_dir="$1"
-		[ -d "$_dir" ] || return 0
-		for f in "$_dir"/*; do
-			[ -f "$f" ] || continue
-			base="$(basename "$f")"
+		if [ -L "$_dir" ] || { [ -e "$_dir" ] && ! [ -d "$_dir" ]; }; then
+            collection=storage
+            return 0
+        fi
+        [ -d "$_dir" ] || return 0
+        [ -r "$_dir" ] && [ -x "$_dir" ] || { collection=storage; return 0; }
+		[ "$(realpath "$_dir")" != "$(realpath "$DEST")" ] || { collection=storage; return 0; }
+		for f in "$_dir"/* "$_dir"/.[!.]* "$_dir"/..?*; do
+			[ -f "$f" ] && [ ! -L "$f" ] || continue
+			base=${f##*/}
+			case "$base" in *[[:cntrl:]]*) continue ;; esac
 			# A file the daemon is still writing is named
 			# "<name>.<sender-node-id>[-n].partial". Exporting it announces a
 			# truncated transfer as though it were the file: a 140 MB folder
@@ -227,55 +108,28 @@ drain() {
 			# been received. The daemon writes the real name when the transfer
 			# completes, so these are left where they are and ignored.
 			case "$base" in
-				*.partial) continue ;;
+				*.partial|*.deleted) continue ;;
 			esac
-			# The size is read before the file is moved out of the
-			# directory it is in.
-			_size="$(wc -c < "$f" 2>/dev/null || echo 0)"
 			out="$(copy_out "$f")"
 			if [ -z "$out" ]; then
 				# Could not move it out. Leave it and say so once, rather
 				# than repeating the same complaint every few seconds.
-				note_stuck "$f"
+				pending=$((pending + 1))
+
 				continue
 			fi
 			count=$((count + 1))
 			names="${names}${names:+, }$base"
 			exported="${exported}${exported:+, }$(basename "$out")"
 			[ -n "$first" ] || first="$out"
-			# Remember what this was, so that the same delivery found in
-			# the other directory is not exported a second time. The newline
-			# must be a real one: a literal backslash-n made every entry one
-			# long line, so `grep -x` never matched and the inbox copy was
-			# exported again.
-			fresh="${fresh}${base} ${_size}
-"
 		done
 	}
 
-	# The daemon's own delivery folder is swept first.
-	#
-	# On a current daemon the same delivery is in two places: the daemon
-	# puts it in the delivery folder, and `tailscale file get` copies it
-	# into the inbox as well. Sweeping both exported every file twice, and
-	# the second copy landed beside the first under a name with a number
-	# on the end. The delivery folder holds the daemon's own copy, so that
-	# is the one kept, and the pull's copy of it is removed.
 	sweep "$DROP_DIR"
-	if [ -n "$fresh" ]; then
-		for f in "$INBOX"/*; do
-			[ -f "$f" ] || continue
-			base="$(basename "$f")"
-			_size="$(wc -c < "$f" 2>/dev/null || echo 0)"
-			if printf '%s' "$fresh" | grep -qxF "$base $_size"; then
-				rm -f "$f" 2>/dev/null
-			fi
-		done
-	fi
-	sweep "$INBOX"
+
 
 	if [ "$count" -gt 0 ]; then
-		log_line "received ${count}: ${names}"
+
 		# `cmd notification post` only creates a transient shell channel: it
 		# returns success but does not survive in the notification shade. So
 		# the durable record is this file, which the app reads and shows the
@@ -295,113 +149,142 @@ drain() {
 	[ "$count" -gt 0 ]
 }
 
-# Consecutive failures. A daemon restart looks like one failure; a genuinely
-# broken CLI looks like several. Quiet for the first, loud after that.
+# Consecutive failures are tracked in the parent, not the lock subshell.
 FAIL_STREAK=0
-
-report_failure() {
-	FAIL_STREAK=$((FAIL_STREAK + 1))
-	log_line "pull failed (${FAIL_STREAK}): ${1:-unknown}"
-	if [ "$FAIL_STREAK" -eq 3 ]; then
-		# Three in a row is not a restart. Tell the user, because otherwise a
-		# dead receiver is indistinguishable from "no files are arriving".
-		cmd notification post -t "Taildrop not receiving" -s "$NOTIFY_CHANNEL" \
-			"tag" "taildrop-error" "Taildrop not receiving" \
-			"Could not reach the daemon: ${1:-unknown}. Received files will not be picked up." \
-			>/dev/null 2>&1
-	fi
+receiver_health() {
+    state=$1
+    case "$state" in
+        busy) return ;;
+        starting|empty|published) FAIL_STREAK=0 ;;
+        *) [ "$FAIL_STREAK" -ge 6 ] || FAIL_STREAK=$((FAIL_STREAK+1)) ;;
+    esac
+    value="$state $FAIL_STREAK"
+    if [ "$value" != "${last_health:-}" ]; then
+        tmp="$TS_RUN_DIR/receiver.health.$$"
+        if printf '%s\n' "$value" > "$tmp" && mv -f "$tmp" "$TS_RUN_DIR/receiver.health"; then
+            last_health=$value
+        fi
+    fi
+    if [ "$FAIL_STREAK" = 3 ]; then
+        timeout 3 cmd notification post -t "Taildrop needs attention" taildrop-error \
+            "Check storage and daemon access. See TailBridge diagnostics or reborn doctor." >/dev/null 2>&1
+    fi
 }
-
-report_ok() {
-	[ "$FAIL_STREAK" -gt 0 ] && log_line "recovered after ${FAIL_STREAK} failure(s)"
-	FAIL_STREAK=0
+automatic() {
+    if [ "${COLLECT_V1:-1}" != 1 ] || [ "${PUBLISH_V1:-1}" != 1 ]; then probe_collector; fi
+    result=$(collect auto)
+    case "$result" in empty|published|busy|partial|storage|failed) ;; *) result=failed ;; esac
+    receiver_health "$result"
+    case "$result" in
+        busy) sleep 2 ;;
+        empty|published) wait_for_incoming 8>&- ;;
+        *) sleep "$((1 << FAIL_STREAK))" ;;
+    esac
 }
 
 # ---------------------------------------------------------------- singleton --
-stop() {
-	[ -f "$PIDFILE" ] || return 0
-	_pid="$(cat "$PIDFILE" 2>/dev/null)"
-	rm -f "$PIDFILE" || true
-	[ -n "$_pid" ] || return 0
-
-	# Only ever kill the receiver.
-	#
-	# The pid file outlives the process: if the receiver is killed, the file
-	# stays, and the kernel is free to hand that process number to something
-	# else entirely. A later `stop` would then kill that unrelated process --
-	# which on a phone is how you take out an app the user never asked you
-	# to touch. So the process is checked before it is signalled.
-	if [ ! -r "/proc/${_pid}/cmdline" ]; then
-		return 0
-	fi
-	case "$(tr '\0' ' ' < "/proc/${_pid}/cmdline" 2>/dev/null)" in
-	*tailscaled.receive*) kill "$_pid" 2>/dev/null || true ;;
-	*) : # not ours; leave it alone ;;
-	esac
-	return 0
-}
-
+. "$DIR/ownership.sh"
+owner="$TS_DIR/receiver.owner"
 case "${1:-run}" in
-stop)
-	stop
-	exit 0
-	;;
-status)
-	if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
-		echo "receiving: yes (pid $(cat "$PIDFILE"))"
-	else
-		echo "receiving: no"
-	fi
-	exit 0
-	;;
+    stop) ts_stop "$owner"; exit $? ;;
+    status)
+        if pid=$(ts_owned "$owner"); then echo "receiving: yes (pid $pid)"
+        else echo "receiving: no"; fi
+        exit 0 ;;
+    once)
+        wait_seconds=${2:-0}
+        case "$wait_seconds" in *[!0-9]*|?????*|0?*) exit 2 ;; esac ;;
+    run) ;;
+    *) exit 2 ;;
 esac
-
-stop
-mkdir -p "$TS_RUN_DIR"
-
-# Only one receiver may run.
-#
-# Two of them race for the same deliveries: one moves a file out of the
-# inbox and the other finds it gone, and both announce it. The pid file only
-# remembers one of them, so a receiver left over from an earlier start is not
-# stopped by it and the two go on fighting over the same files.
-#
-# The match is on the full path so that nothing else on the device is
-# touched.
-for _p in $(pgrep -f '/tailscale/scripts/tailscaled.receive' 2>/dev/null); do
-	[ "$_p" = "$$" ] && continue
-	kill -9 "$_p" 2>/dev/null
-done
-sleep 1
-
-echo $$ > "$PIDFILE"
-
-# Take the pid file with us. A stale one is how a later stop ends up
-# signalling a process number the kernel has since handed to somebody else.
-cleanup_pidfile() {
-	[ -f "$PIDFILE" ] || return 0
-	[ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] || return 0
-	rm -f "$PIDFILE" 2>/dev/null || true
+mkdir -p "$TS_RUN_DIR" || exit 1
+probe_collector() {
+    COLLECT_V1=0
+    PUBLISH_V1=0
+    features=$(timeout 5 "$TS_BIN_DIR/tailscaled" --reborn-capabilities 2>/dev/null) || return 1
+    case " $features " in *" collect-v1 "*) COLLECT_V1=1 ;; esac
+    case " $features " in *" publish-v1 "*) PUBLISH_V1=1 ;; esac
 }
-trap cleanup_pidfile EXIT INT TERM
+probe_collector
+# Hold only during a sweep, never across the event wait. A publisher
+# inherits this descriptor so termination cannot admit a competing copy.
+collect() (
+    # Same ordering as native file get. No lifecycle lock or nested CLI.
+    exec 5>>"$TS_DIR/transfer.lock" 6>>"$TS_DIR/receive-sweep.lock" || exit 1
+    ts_flock -s -n 1 >&5 && ts_lock 6
+    lock_status=$?
+    if [ "$lock_status" -ne 0 ]; then
+        if [ "$lock_status" -ne 1 ]; then
+            if [ "$1" = once ]; then echo '{"contract":1,"error":"publisher unavailable"}'; else echo failed; fi
+            exit 1
+        fi
+        if [ "$1" = once ]; then echo '{"contract":1,"error":"busy"}'; else echo busy; fi
+        exit 1
+    fi
+    if [ "$PUBLISH_V1" != 1 ] || [ "$COLLECT_V1" != 1 ]; then
+        if [ "$1" = once ]; then echo '{"contract":1,"error":"publisher unavailable"}'; else echo failed; fi
+        exit 1
+    fi
+    # Apply a completed folder transition only between sweeps.
+    if [ -f "$TS_DIR/taildrop.dir" ] && [ ! -L "$TS_DIR/taildrop.dir" ]; then
+        IFS= read -r chosen < "$TS_DIR/taildrop.dir"
+        case "$chosen" in /storage/*|/sdcard/*) DEST=$chosen ;; esac
+    fi
+    drain
+    if [ "$1" = once ]; then
+        printf '{"contract":1,"published":%d,"pending":%d,"collection":"%s"}\n' "$count" "$pending" "$collection"
+        [ "$pending" = 0 ] && [ "$collection" = ok ]
+    elif [ "$pending" != 0 ] || [ "$collection" != ok ]; then
+        if [ "$count" -gt 0 ]; then echo partial
+        elif [ "$pending" != 0 ] || [ "$collection" = storage ]; then echo storage
+        else echo failed; fi
+    elif [ "$count" -gt 0 ]; then echo published
+    else echo empty
+    fi
+)
 
-log_line "receiver started (pid $$, destination ${DEST})"
+if [ "${1:-run}" = once ]; then
+    collect once
+    exit $?
+fi
+exec 8>"$TS_DIR/receiver.lock"
+ts_lock 8 || exit 1
+ts_record "$owner" "$$" || exit 1
+trap 'exit 0' INT TERM
+trap 'rm -f "$owner"' EXIT
 
-# Drain whatever piled up while we were not running, before blocking.
-drain
+receiver_health starting
+FAIL_STREAK=0
 
+# Watch for completions and aggregate progress, then reconcile even when a
+# daemon omits events. Close the inherited owner lock in the bounded watcher.
+wait_for_incoming() {
+    case " $features " in
+        *" incoming-v1 "*) ;;
+        *) sleep "${TS_RECEIVE_INTERVAL:-2}"; return ;;
+    esac
+    {
+        timeout 15 "$TS_BIN_DIR/tailscaled" --reborn-incoming 8>&- 2>/dev/null ||
+            sleep "${TS_RECEIVE_INTERVAL:-2}"
+    } | while read -r amount received total; do
+        case "$amount:$received:$total" in *[!0-9:-]*) continue ;; esac
+        timeout 3 am broadcast -n "com.tailbridge/com.paras.tailbridge.ReceiveNotifier" \
+            -a "com.tailbridge.RECEIVING" --ei count "$amount" \
+            --el received "$received" --el total "$total" >/dev/null 2>&1
+    done
+}
+
+# Reuse an existing wakeup. The supervisor takes the authoritative flock.
+# No background probe, CLI call or wakeup while an owned supervisor is alive.
+next_check=0
 while :; do
-	# drain() does the pulling. It must be the only thing that does: an earlier
-	# version also ran `file get --wait` here, which pulled the file into the
-	# inbox before drain took its snapshot, so drain then classified the brand
-	# new file as already-seen and skipped it. The file arrived and was never
-	# announced.
-	#
-	# The sleep paces the loop. `file get --wait` was tried as the trigger and
-	# is not one here: measured on this device it blocks, but it does not wake
-	# when a delivery arrives -- a file sent 5s in was still not returned after
-	# 40s, while this poll had already picked it up. So polling is the trigger,
-	# at 2s. An empty poll costs about 10ms.
-	drain
-	sleep "${TS_RECEIVE_INTERVAL:-2}"
+    automatic
+    if read -r uptime rest < /proc/uptime && [ "${uptime%%.*}" -ge "$next_check" ]; then
+        next_check=$(( ${uptime%%.*} + 120 ))
+        if [ ! -e "$TS_MOD_DIR/disable" ] && [ ! -e "$TS_MOD_DIR/remove" ] &&
+            [ ! -e "$TS_DIR/.install-pending" ] && [ -x "$DIR/keepalive.sh" ] &&
+            ! ts_owned "$TS_DIR/supervisor.owner" >/dev/null; then
+            nohup "$DIR/keepalive.sh" 8>&- </dev/null >/dev/null 2>&1 &
+        fi
+    fi
 done

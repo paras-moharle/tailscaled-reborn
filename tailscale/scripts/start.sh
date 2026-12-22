@@ -2,35 +2,35 @@
 DIR=$(dirname "$(realpath "$0")")
 # shellcheck source=../settings.sh
 . "$DIR"/../settings.sh
-case "$1" in
-    postinstall)
-      # Reset the run directory and then carry on into the normal start
-      # sequence below. This used to restart only the daemon and exit, so a
-      # freshly flashed phone had no Taildrop receiver and no supervisor until
-      # its next reboot: files sent in that window were never announced, and a
-      # daemon crash was never noticed.
-      rm -rf "$TS_RUN_DIR" && mkdir -p "$TS_RUN_DIR"
-    ;;
-esac
+. "$DIR/ownership.sh"
+ts_promoted || exit 1
+mkdir -p "$TS_RUN_DIR" || exit 1
+
 start_service() {
   if [ ! -f "${TS_MOD_DIR}/disable" ]; then
     ensure_cli_symlink
-    tailscaled.service start >> "/dev/null" 2>&1
+    tailscaled.service recover >> "$TS_RUN_LOG_FILE" 2>&1 || return 1
   else
     log Info "The module is disabled; not starting the daemon."
   fi
   return 0
 }
 start_inotifyd() {
-  for PID in $(busybox pidof inotifyd); do
-    if grep -q "tailscaled.inotify" "/proc/$PID/cmdline"; then
-      kill -9 "$PID"
-    fi
-  done
+  . "$DIR/ownership.sh"
+  exec 6>"$TS_DIR/inotify.lock"
+  ts_lock 6 || { exec 6>&-; return 0; }
+  if ts_owned "$TS_DIR/inotify.owner" >/dev/null; then
+    exec 6>&-
+    return 0
+  fi
   # Append, not truncate: runs.log is rotated (2000 lines kept) rather than
   # wiped, and this line used to erase that history on every boot.
   echo "${CURRENT_TIME} [Info]: Starting tailscaled inotify service" >> "${TS_RUN_LOG_FILE}"
-  inotifyd "tailscaled.inotify" "${TS_MOD_DIR}" >> "/dev/null" 2>&1 &
+  inotifyd "tailscaled.inotify" "${TS_MOD_DIR}" 6>&- >> "/dev/null" 2>&1 &
+  watcher=$!
+  sleep 0.1
+  ts_record "$TS_DIR/inotify.owner" "$watcher" || { exec 6>&-; return 1; }
+  exec 6>&-
   return 0
 }
 
@@ -39,7 +39,6 @@ start_inotifyd() {
 # without it a file sent from a desktop sits in the inbox and the sender is
 # told it worked.
 start_receiver() {
-  tailscaled.receive stop >/dev/null 2>&1
   tailscaled.receive run >> "/dev/null" 2>&1 &
   return 0
 }
@@ -52,12 +51,6 @@ start_receiver() {
 # checks the `disable` file and the wanted state itself, so it never undoes
 # a stop the user asked for.
 start_keepalive() {
-  # The supervisor runs under /system/bin/sh, so its process name is "sh"
-  # and pidof cannot find it. Match the full path instead.
-  for PID in $(pgrep -f '/tailscale/scripts/keepalive.sh' 2>/dev/null); do
-    [ "$PID" = "$$" ] && continue
-    kill -9 "$PID" 2>/dev/null
-  done
   nohup "${TS_SCRIPTS_DIR}/keepalive.sh" >> "/dev/null" 2>&1 &
   return 0
 }

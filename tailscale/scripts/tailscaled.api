@@ -47,17 +47,6 @@ valid_token() {
 	printf '%s' "$1" | grep -qE '^[A-Za-z0-9._:@/+-]+$'
 }
 
-valid_hostname() {
-	printf '%s' "$1" | grep -qE '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$'
-}
-
-valid_bool() {
-	case "$1" in
-	true | false) return 0 ;;
-	esac
-	return 1
-}
-
 ts_json() { timeout 15 "$TS_CLI" "$@" 2>/dev/null; }
 
 current_version() { "$TS_BIN_DIR/tailscaled" --version 2>/dev/null | head -1 | tr -d ' \r'; }
@@ -93,8 +82,9 @@ module_version() {
 # Putting it back here means the module repairs itself whenever anything
 # looks at it -- the app polls this every few seconds, and so does any script
 # that asks the daemon how it is.
+. "$DIR/ownership.sh"
 supervisor_running() {
-	busybox pgrep -f '/tailscale/scripts/keepalive.sh' >/dev/null 2>&1
+	ts_owned "$TS_DIR/supervisor.owner" >/dev/null
 }
 
 ensure_supervisor() {
@@ -115,18 +105,9 @@ api_status() {
 	[ -n "$_ver" ] || _ver=unknown
 
 	_daemon=stopped
-	# The process name, not the whole command line.
-	#
-	# `pgrep -f 'tailscaled -no-logs'` matches any process whose command
-	# line happens to contain that text -- a shell running a command that
-	# mentions the daemon, for instance. That is not a rare thing to
-	# happen, and when it does the API reports a daemon that is not
-	# running as running, and the supervisor believes the same and never
-	# restarts it. `pgrep -x` matches the name exactly, and the daemon's
-	# name is exactly "tailscaled".
-	busybox pgrep -x tailscaled >/dev/null 2>&1 && _daemon=running
+    ts_owned "$TS_DIR/daemon.owner" >/dev/null && _daemon=running
 
-	ensure_supervisor
+	ensure_supervisor || true
 	_supervisor=stopped
 	supervisor_running && _supervisor=running
 
@@ -229,8 +210,6 @@ api_status() {
 	      advertiseRoutes: arr($p.AdvertiseRoutes),
 	      exitNodeID: ($p.ExitNodeID // ""),
 	      runSSH: ($p.RunSSH // false),
-	      runWebClient: ($p.RunWebClient // false),
-	      netfilterMode: ($p.NetfilterMode // ""),
 	      snatSubnetRoutes: ($p.NoSNAT | not),
 	      hostname: ($p.Hostname // ""),
 	      loggedOut: ($p.LoggedOut // false)
@@ -265,62 +244,29 @@ api_prefs() { api_status; }
 
 # set <key> <value>
 api_set() {
-	need_cli
-	_k="${1:-}"
-	_v="${2:-}"
-	[ -n "$_k" ] || err "set: missing key"
-
-	case "$_k" in
-	accept-dns | shields-up | accept-routes | advertise-exit-node | run-ssh | run-webclient | snat-subnet-routes)
-		valid_bool "$_v" || err "set: $_k expects true or false, got '$_v'"
-		case "$_k" in
-		accept-dns) _flag="--accept-dns=$_v" ;;
-		shields-up) _flag="--shields-up=$_v" ;;
-		accept-routes) _flag="--accept-routes=$_v" ;;
-		advertise-exit-node) _flag="--advertise-exit-node=$_v" ;;
-		run-ssh) _flag="--ssh=$_v" ;;
-		run-webclient) _flag="--webclient=$_v" ;;
-		snat-subnet-routes) _flag="--snat-subnet-routes=$_v" ;;
-		esac
-		;;
-	netfilter-mode)
-		valid_token "$_v" || err "set: invalid netfilter-mode '$_v'"
-		_flag="--netfilter-mode=$_v"
-		;;
-	hostname)
-		valid_hostname "$_v" || err "set: invalid hostname '$_v'"
-		_flag="--hostname=$_v"
-		;;
-	exit-node)
-		if [ "$_v" = "none" ]; then
-			_flag="--exit-node=none"
-		else
-			valid_token "$_v" || err "set: invalid exit node '$_v'"
-			_flag="--exit-node=$_v"
-		fi
-		;;
-	advertise-routes)
-		# comma-separated CIDRs, e.g. "192.168.1.0/24" or "" to clear
-		if [ -n "$_v" ]; then
-			printf '%s' "$_v" | grep -qE '^[0-9a-fA-F.:/]+(,[0-9a-fA-F.:/]+)*$' \
-				|| err "set: invalid routes '$_v'"
-		fi
-		_flag="--advertise-routes=$_v"
-		;;
-	*)
-		err "set: unknown key '$_k'"
-		;;
-	esac
-
-	# _flag is built only from validated pieces; still guard the empty case.
-	[ -n "$_flag" ] || err "set: nothing to do for '$_k'"
-
-	_out="$(timeout 20 "$TS_CLI" set "$_flag" 2>&1)" || {
-		printf '{"ok":false,"error":%s}\n' "$("$JQ" -Rn --arg e "${_out:-set failed}" '$e')"
-		return 0
-	}
-	# `tailscale set` is silent on success
-	api_status
+    [ "$#" -eq 2 ] || err "Expected preference and value"
+    _v="${2:-}"
+    case "${1:-}" in
+        hostname) _op=hostname ;;
+        advertise-routes) _op=routes ;;
+        exit-node) _op=exit; if [ "$_v" = none ]; then _v=''; fi ;;
+        *)
+            case "${1:-}" in
+                accept-dns) _op=dns ;;
+                accept-routes) _op=routes ;;
+                shields-up) _op=shields ;;
+                run-ssh) _op=ssh ;;
+                advertise-exit-node) _op=offerexit ;;
+                snat-subnet-routes) _op=snat ;;
+                *) err "Unsupported preference" ;;
+            esac
+            case "$_v" in true) _v=on ;; false) _v=off ;; *) err "Expected true or false" ;; esac
+            "$DIR/reborn" network "$_op" "$_v" >/dev/null || err "Change unconfirmed. Refresh before retrying."
+            api_status
+            return ;;
+    esac
+    "$DIR/reborn" admin "$_op" "$_v" >/dev/null || err "Change unconfirmed. Refresh before retrying."
+    api_status
 }
 
 # --- login ------------------------------------------------------------------
@@ -328,115 +274,28 @@ api_set() {
 # update-check — network-backed, slow. Kept separate from `status` so the
 # dashboard never waits on GitHub.
 api_update_check() {
-	need_cli
-	_cur="$(current_version 2>/dev/null || true)"
-	if _lv="$(latest_version 2>/dev/null)" && [ -n "$_lv" ]; then
-		# A real JSON boolean, not the string "false". This used to quote it,
-		# so the field's type depended on which reader looked at it: Java's
-		# optBoolean happens to parse the string, but a shell or jq consumer
-		# testing `.available == false` would compare a string to a boolean
-		# and quietly get the wrong answer.
-		_avail=false
-		version_is_newer "$_lv" "${_cur:-0}" && _avail=true
-		printf '{"ok":true,"current":%s,"latest":%s,"available":%s,"source":"feed"}\n' \
-			"$("$JQ" -Rn --arg c "$_cur" '$c')" \
-			"$("$JQ" -Rn --arg l "$_lv" '$l')" \
-			"$_avail"
-		return 0
-	fi
-	_out="$(timeout 60 "$TS_CLI" update --dry-run 2>&1)" || true
-	case "$_out" in
-	*"no update needed"* | *"already running"*)
-		printf '{"ok":true,"current":%s,"latest":%s,"available":false,"source":"binary"}\n' \
-			"$("$JQ" -Rn --arg c "$_cur" '$c')" "$("$JQ" -Rn --arg c "$_cur" '$c')"
-		;;
-	*403* | *"rate limit"*)
-		printf '{"ok":false,"error":"rate limited by GitHub; try again later"}\n'
-		;;
-	*)
-		# Parse "Update available: 1.105.0" or "a newer version (1.105.0) is available"
-		# or "to 1.105.0" from the dry-run output. Try multiple patterns.
-		_lv2="$(printf '%s\n' "$_out" | \
-			sed -n \
-				-e 's/.*[Uu]pdate [aA]vailable: \([0-9.]*\).*/\1/p' \
-				-e 's/.*to \([0-9][0-9.]*\).*/\1/p' \
-				-e 's/.*newer version (\([0-9.]*\)).*/\1/p' \
-				-e 's/.*version \([0-9][0-9.]*\) is.*/\1/p' \
-			| head -1)"
-		[ -n "$_lv2" ] || _lv2="$_cur"
-		# `available` must mean what the feed path means by it: latest is
-		# genuinely newer than what is running. This branch used to hardcode
-		# true, so a dry-run that reported the version already installed came
-		# back as "an update is available" with latest == current. Callers that
-		# trusted the flag alone offered an install of the same binary.
-		_avail2=false
-		[ "$_lv2" != "$_cur" ] && version_is_newer "$_lv2" "${_cur:-0}" && _avail2=true
-		printf '{"ok":true,"current":%s,"latest":%s,"available":%s,"source":"binary"}\n' \
-			"$("$JQ" -Rn --arg c "$_cur" '$c')" "$("$JQ" -Rn --arg l "$_lv2" '$l')" \
-			"$_avail2"
-		;;
-	esac
+    need_cli
+    _cur="$(current_version 2>/dev/null || true)"
+    if result=$("$TS_SCRIPTS_DIR/tailscaled.update" check); then
+        printf '%s' "$result" | "$JQ" -ce --arg cur "$_cur" '. + {current:$cur}'
+    else
+        printf '%s\n' '{"ok":false,"error":"Signed update check unavailable"}'
+    fi
 }
 
 api_login() {
-	need_cli
-	_state="$(ts_json status --json | "$JQ" -r '.BackendState // "NoState"')"
-	case "$_state" in
-	Running | NeedsMachineAuth | Starting)
-		printf '{"ok":true,"alreadyLoggedIn":true,"url":"","backend":%s}\n' \
-			"$("$JQ" -Rn --arg b "$_state" '$b')"
-		return 0
-		;;
-	esac
-
-	_tmp="${TS_RUN_DIR}/login.out"
-	_pidf="${TS_RUN_DIR}/login.pid"
-	: >"$_tmp"
-	chmod 0666 "$_tmp" 2>/dev/null || true
-
-	# `tailscale login` blocks until the browser round-trip completes, which can
-	# be minutes, and unlike `tailscale up` it does not touch preferences -- `up`
-	# refuses to run at all when any non-default flag is set, which is exactly
-	# the state a user who has ever changed a setting is in.
-	# minutes. It must NOT be a child of this script: the caller is a transient
-	# `su` session from the app, torn down as soon as it has read our output, and
-	# a login killed at that point never completes -- the app reports success and
-	# the device simply stays signed out.
-	#
-	# nohup inside a detached subshell, so it is reparented to init and outlives
-	# us. The pid is recorded so a retry can tell a pending login from a new one.
-	if [ -f "$_pidf" ] && kill -0 "$(cat "$_pidf" 2>/dev/null)" 2>/dev/null; then
-		: # a login is already waiting for the browser
-	else
-		( nohup timeout 600 "$TS_CLI" login >"$_tmp" 2>&1 & echo $! >"$_pidf" )
-	fi
-
-	_url=""
-	_i=0
-	while [ "$_i" -lt 20 ]; do
-		sleep 1
-		_url="$(grep -oE 'https://login\.tailscale\.com/[a-zA-Z0-9/._?=&-]+' "$_tmp" 2>/dev/null | head -1)"
-		[ -n "$_url" ] && break
-		_i=$((_i + 1))
-	done
-
-	_raw="$("$JQ" -Rs '.[-400:]' <"$_tmp" 2>/dev/null || printf '""')"
-	if [ -z "$_url" ]; then
-		# Silent failure is the worst outcome here: the app would report that
-		# sign-in started and then nothing would ever happen.
-		printf '{"ok":false,"error":"no auth URL from tailscale login","raw":%s}\n' "$_raw"
-		rm -f "$_pidf"
-		return 0
-	fi
-
-	printf '{"ok":true,"alreadyLoggedIn":false,"url":%s,"raw":%s}\n' \
-		"$("$JQ" -Rn --arg u "$_url" '$u')" "$_raw"
-	rm -f "$_pidf"
+    # The browser handoff is transient. Never put it in a world-readable
+    # login.out, trace, shared command argument or diagnostic record.
+    set +x
+    "$TS_SCRIPTS_DIR/reborn" session-v1 login || err "Login unavailable. Check daemon and control server."
 }
 
 api_logout() {
 	need_cli
-	timeout 20 "$TS_CLI" logout >/dev/null 2>&1 || err "logout failed"
+	_identity=$(ts_json status --json --peers=false | "$JQ" -ce '.Self | select(.ID and .UserID) | {ID, UserID}') ||
+        err "Cannot confirm account. Refresh before signing out."
+    printf '%s' "$_identity" | "$DIR/reborn" session-v1 logout >/dev/null ||
+        err "Sign-out unconfirmed. Check the account and active transfers."
 	api_status
 }
 
@@ -572,45 +431,20 @@ api_receive() {
 	_wait="${1:-0}"
 	printf '%s' "$_wait" | grep -qE '^[0-9]{1,4}$' || _wait=0
 
-	_inbox="${TS_DIR}/inbox"
-	mkdir -p "$_inbox"
-	chmod 0700 "$_inbox"
-
-	if [ "$_wait" -gt 0 ]; then
-		# `set -e` is on and this is an assignment: without `set +e` a
-		# non-zero timeout or `file get` would abort the whole script before
-		# the JSON below is printed, and the app would report the module as
-		# broken instead of showing the delivery result.
-		set +e
-		_out="$(timeout $((_wait + 10)) "$TS_CLI" file get --wait "$_inbox" 2>&1)"
-		_rc=$?
-		set -e
-	else
-		set +e
-		_out="$(timeout 60 "$TS_CLI" file get "$_inbox" 2>&1)"
-		_rc=$?
-		set -e
-	fi
-
-	printf '{"ok":%s,"dir":%s,"output":%s}\n' \
-		"$([ "$_rc" -eq 0 ] && echo true || echo false)" \
-		"$("$JQ" -Rn --arg d "$_inbox" '$d')" \
-		"$("$JQ" -Rs '.' <<-EOF
-			$_out
-		EOF
-		)"
+    if result=$("$TS_SCRIPTS_DIR/tailscaled.receive" once "$_wait"); then
+        ok=true
+    else
+        ok=false
+    fi
+    "$JQ" -n --argjson ok "$ok" --arg dir "$TS_TAILDROP_DIR" --arg output "$result" \
+        '{ok:$ok,dir:$dir,output:$output}'
 }
 
 # --- diagnostics -------------------------------------------------------------
 
 api_logs() {
-	_n="${1:-120}"
-	printf '%s' "$_n" | grep -qE '^[0-9]{1,5}$' || _n=120
-	_tail="$(busybox tail -n "$_n" "${TS_LOG_FILE}" 2>/dev/null || echo '')"
-	printf '{"ok":true,"log":%s}\n' "$("$JQ" -Rs '.' <<-EOF
-		$_tail
-	EOF
-	)"
+    _events=$("$DIR/reborn" logs) || err "Daemon log unavailable"
+    "$JQ" -nc --arg events "$_events" '{ok:true,log:$events}'
 }
 
 api_service() {
@@ -620,58 +454,28 @@ api_service() {
 	status) ;;
 	*) err "service: unknown action $_act" ;;
 	esac
-	timeout 90 "${TS_SCRIPTS_DIR}/tailscaled.service" "$_act" >/dev/null 2>&1 || true
-	sleep 2
-	api_status
+    if [ "$_act" != status ]; then
+        timeout 90 "$TS_SCRIPTS_DIR/reborn" "$_act" >/dev/null 2>&1 ||
+            err "Daemon operation failed or timed out"
+        report=$(timeout 10 "$TS_SCRIPTS_DIR/reborn" doctor) || err "Daemon verification unavailable"
+        printf '%s' "$report" | "$JQ" -se --arg action "$_act" '
+            length==1 and (.[0] | if $action=="stop" then
+                .wanted=="stopped" and .owned==false and .api==false
+            else .wanted=="running" and .owned==true and .api==true end)' >/dev/null ||
+            err "Daemon state unconfirmed"
+    fi
+    api_status
 }
 
 api_update() {
-	#
-	# Report what actually happened.
-	#
-	# This used to discard the updater's output and `|| true` its exit status,
-	# then return a plain status. The app therefore said "Done" after a failed
-	# download exactly as it did after a successful install, which is the one
-	# thing a user cannot forgive: they were told their daemon was updated while
-	# it had not been.
-	#
-	# The updater records the outcome in run/update.state (`ok-<version>`,
-	# `failed-update`, `rolled-back`), so read that and compare the binary's
-	# version either side of the run. Both are needed: state says whether it
-	# worked, the version pair says whether anything actually changed.
-	#
-	_before="$(current_version)"
-	timeout 900 "${TS_SCRIPTS_DIR}/tailscaled.update" run >/dev/null 2>&1 || true
-	_after="$(current_version)"
-	_state="$(cat "${TS_RUN_DIR}/update.state" 2>/dev/null || echo unknown)"
-
-	_b="$("$JQ" -Rn --arg v "${_before:-unknown}" '$v')"
-	_a="$("$JQ" -Rn --arg v "${_after:-unknown}" '$v')"
-	_s="$("$JQ" -Rn --arg v "${_state:-unknown}" '$v')"
-
-	case "$_state" in
-		failed-update | rolled-back)
-			_reason="$(grep -m1 -i 'Error' "${TS_RUN_DIR}/runs.log" 2>/dev/null |
-				tail -1 | sed 's/^.*\[Error\]: *//')"
-			[ -n "$_reason" ] || _reason="the updater reported ${_state}"
-			printf '{"ok":false,"error":%s,"before":%s,"after":%s,"state":%s}\n' \
-				"$("$JQ" -Rn --arg e "$_reason" '$e')" "$_b" "$_a" "$_s"
-			;;
-		ok-*)
-			if [ "$_before" = "$_after" ]; then
-				printf '{"ok":true,"updated":false,"before":%s,"after":%s,"state":%s}\n' \
-					"$_b" "$_a" "$_s"
-			else
-				printf '{"ok":true,"updated":true,"before":%s,"after":%s,"state":%s}\n' \
-					"$_b" "$_a" "$_s"
-			fi
-			;;
-		*)
-			# No usable state: do not claim a result that was never recorded.
-			printf '{"ok":false,"error":"the updater did not report an outcome","before":%s,"after":%s,"state":%s}\n' \
-				"$_b" "$_a" "$_s"
-			;;
-	esac
+    case "$1" in run|rollback) ;; *) err "Unsupported operation" ;; esac
+    before=$(current_version) || return 1
+    if result=$("$TS_SCRIPTS_DIR/tailscaled.update" "$1"); then
+        after=$(current_version) || return 1
+        printf '%s' "$result" | "$JQ" -ce --arg b "$before" --arg a "$after" '. + {before:$b,after:$a}'
+    else
+        printf '%s\n' '{"ok":false,"error":"Update unconfirmed. Check reborn update status."}'
+    fi
 }
 
 api_version() {
@@ -735,7 +539,8 @@ service)
 	shift
 	api_service "$@"
 	;;
-update) api_update ;;
+update) api_update run ;;
+rollback) api_update rollback ;;
 version) api_version ;;
 *)
 	err "unknown command: ${1:-<none>}"
