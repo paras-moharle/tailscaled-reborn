@@ -85,14 +85,15 @@ class PreservationTests(unittest.TestCase):
                         if [ "$*" = "path --user 0 com.tailbridge" ]; then
                             echo '{answer}'
                         else
-                            echo "attempt"
+                            echo "attempt" >> attempts
                             return 1
                         fi
                     }}
                 """ + section)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertEqual(expected, accepted.exists())
-                self.assertEqual(not expected, b"attempt" in result.stdout)
+                self.assertEqual(not expected, (self.work / "attempts").exists())
+                (self.work / "attempts").unlink(missing_ok=True)
                 self.assertEqual(not expected, (self.work / "app/replacement-pending").exists())
 
     def drain(self, inject=""):

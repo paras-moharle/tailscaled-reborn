@@ -36,6 +36,106 @@ done
 # control plane.
 sleep 5
 
+# Replay only the manager-promoted image, after a change of boot ID. A journal
+# here owns scripts and settings only. Enrollment and engine generations never
+# participate in this transaction.
+activate_scripts() (
+    set -eu
+    umask 077
+    base=$1
+    root=$2
+    src="$base/runtime.next"
+    tx="$root/.service-swap"
+    for name in update lifecycle transfer receive-sweep supervisor receiver; do
+        [ ! -L "$root/$name.lock" ] || exit 1
+    done
+    exec 8>>"$root/update.lock" 9>>"$root/lifecycle.lock" 4>>"$root/transfer.lock" 5>>"$root/receive-sweep.lock" 6>>"$root/supervisor.lock" 7>>"$root/receiver.lock"
+    for fd in 8 9 4 5 6 7; do
+        if command -v flock >/dev/null 2>&1; then
+            flock -n 1 >&"$fd" || exit 1
+        else
+            busybox flock -n 1 >&"$fd" || exit 1
+        fi
+    done
+    [ ! -L "$tx" ] && [ ! -L "$root/scripts" ] && [ ! -L "$root/settings.sh" ] || exit 1
+    restore_scripts() {
+        for part in scripts settings.sh; do
+            if [ -e "$tx/$part" ]; then
+                [ ! -e "$root/$part" ] || mv "$root/$part" "$tx/rejected-$part" || return 1
+                mv "$tx/$part" "$root/$part" || return 1
+            fi
+        done
+        mv "$tx" "$tx.failed.$$"
+    }
+    if [ -d "$tx" ]; then restore_scripts || exit 1; fi
+    [ -d "$src" ] || exit 0
+    [ ! -L "$base/runtime.sha256" ] && [ -s "$base/runtime.sha256" ] || exit 1
+    [ ! -L "$src" ] && [ ! -L "$src/scripts" ] || exit 1
+    [ ! -e "$root/.install-pending" ] || exit 1
+    before=$(cat "$base/runtime.boot") || exit 1
+    now=$(cat /proc/sys/kernel/random/boot_id) || exit 1
+    [ -n "$before" ] && [ -n "$now" ] && [ "$before" != "$now" ] || exit 1
+    check_tree() (
+        cd "$1" || exit 1
+        for item in settings.sh scripts/*; do
+            [ -f "$item" ] && [ ! -L "$item" ] && sh -n "$item" || exit 1
+        done
+        sha256sum settings.sh scripts/* | cmp -s - "$base/runtime.sha256"
+    )
+    check_tree "$src" || exit 1
+    if check_tree "$root"; then exit 0; fi
+    [ -f "$root/settings.sh" ] && [ -d "$root/scripts" ] || exit 1
+    mkdir "$tx" "$tx/new" "$tx/new/scripts" || exit 1
+    trap 'restore_scripts || exit 1' EXIT
+    cp "$src/settings.sh" "$tx/new/settings.sh" &&
+        cp "$src"/scripts/* "$tx/new/scripts/" &&
+        chmod 0755 "$tx/new/scripts" "$tx/new"/scripts/* &&
+        chmod 0600 "$tx/new/settings.sh" || exit 1
+    if [ -x /system/bin/chcon ]; then
+        /system/bin/chcon u:object_r:system_file:s0 "$tx/new/scripts" "$tx/new"/scripts/* || exit 1
+    fi
+    check_tree "$tx/new" || exit 1
+    for part in scripts settings.sh; do
+        mv "$root/$part" "$tx/$part" && mv "$tx/new/$part" "$root/$part" || exit 1
+    done
+    check_tree "$root" || exit 1
+    mkdir -p "$root/backups" && [ ! -L "$root/backups" ] || exit 1
+    saved=$(mktemp -d "$root/backups/service.XXXXXXXX") || exit 1
+    mv "$tx" "$saved/previous" || exit 1
+    trap - EXIT
+)
+
+promoted_dir=/data/adb/modules/paras-tailscaled
+runtime_dir=/data/adb/tailscale
+if [ -d "$runtime_dir/.service-swap" ] || [ -d "$promoted_dir/runtime.next" ]; then
+    # Check the original controller against the promoted manager before swapping.
+    actual=$(sha256sum "$runtime_dir/bin/reborn-controller") || exit 1
+    expected=$("$runtime_dir/bin/jq" -er '.engine.Digest' "$promoted_dir/release.json") || exit 1
+    [ "${actual%% *}" = "$expected" ] || exit 1
+    if ! activate_scripts "$promoted_dir" "$runtime_dir"; then
+        echo "Service staging failed. Check module integrity and free space." >>"$TS_RUN_DIR/runs.log"
+        [ ! -e "$runtime_dir/.service-swap" ] || exit 1
+    fi
+fi
+
+# Never retry an uncertain install without confirmation. Reconcile the exact
+# monolithic APK only after Android reports the package for the primary user.
+confirm_companion() (
+    app="$1/app"
+    [ ! -L "$1/update.lock" ] && [ ! -e "$1/.skip-tailbridge" ] && [ ! -L "$app" ] &&
+        [ -f "$app/replacement-pending" ] && [ ! -L "$app/TailBridge.apk" ] || exit 0
+    exec 8>>"$1/update.lock"
+    if command -v flock >/dev/null 2>&1; then flock -n 1 >&8 || exit 1
+    else busybox flock -n 1 >&8 || exit 1; fi
+    apk=$(timeout 10 pm path --user 0 "$2" 2>/dev/null) || exit 1
+    case "$apk" in package:/data/app/*/base.apk) ;; *) exit 1 ;; esac
+    apk=${apk#package:}
+    case "$apk" in *[!a-zA-Z0-9_./~=+-]*|*/../*) exit 1 ;; esac
+    [ -f "$apk" ] && [ ! -L "$apk" ] && cmp -s "$apk" "$app/TailBridge.apk" &&
+        mv "$app/replacement-pending" "$app/replacement-accepted"
+)
+confirm_companion "$runtime_dir" com.tailbridge || echo "Companion verification pending" >>"$TS_RUN_DIR/runs.log"
+
 # Start the daemon, the Taildrop receiver and the supervisor that keeps them
 # alive.
 (

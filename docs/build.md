@@ -10,6 +10,8 @@ Install JDK 17, Gradle 8.11.1, Android command-line tools, SDK platform 36 exten
 
 ```sh
 sdkmanager "platforms;android-36-ext19" "build-tools;37.0.0"
+export ANDROID_USER_HOME="$HOME/.local/share/tailbridge-dev"
+install -d -m 700 "$ANDROID_USER_HOME"
 gradle --no-daemon -p next -PdevSender=false testDebugUnitTest lintDebug lintProfile assembleProfile assembleRelease
 ```
 

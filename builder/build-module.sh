@@ -76,6 +76,8 @@ cp "$root/module.prop" "$root/customize.sh" "$root/service.sh" \
    "$root/uninstall.sh" "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$stage/"
 if (( PROFILE )); then
     sed -i 's/^APP_PACKAGE=com\.tailbridge$/APP_PACKAGE=com.tailbridge.dev/' "$stage/customize.sh"
+    sed -i '/^confirm_companion /s/com\.tailbridge /com.tailbridge.dev /' "$stage/service.sh"
+    grep -Fq 'confirm_companion "$runtime_dir" com.tailbridge.dev ' "$stage/service.sh"
     grep -Fx 'APP_PACKAGE=com.tailbridge.dev' "$stage/customize.sh" >/dev/null
 fi
 cp -R "$root/META-INF/com/google/android/." "$stage/META-INF/com/google/android/"

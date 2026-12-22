@@ -152,33 +152,79 @@ choose_companion() {
     ui_print "- Install TailBridge: $install_app"
 }
 
-# Only an identical local controller and runtime can keep operating during staging.
-# The running receiver keeps its original script until manager promotion and reboot.
+# A managed seed can be running before the first engine journal exists.
+# Never select a different controller or cross the local/signed trust boundary.
 refresh_eligible() {
-    [ "$channel" = local ] && [ ! -e "$TS_DIR/bin/bootstrap.json" ] &&
-        [ ! -e "$TS_DIR/.install-pending" ] && [ ! -L "$TS_DIR/.install-pending" ] &&
-        [ -f "$TS_DIR/generations/state.json" ] && [ ! -L "$TS_DIR/generations/state.json" ] &&
+    upgrade_reason="Historical or interrupted installation"
+    [ ! -L "$TS_DIR/generations" ] && [ ! -L "$TS_DIR/bin" ] && [ ! -L "$TS_DIR/scripts" ] || return 1
+    refresh_scripts=no
+    [ ! -e "$TS_DIR/.install-pending" ] && [ ! -L "$TS_DIR/.install-pending" ] &&
         [ ! -e "$TS_DIR/tmp/tailscaled.state" ] && [ ! -L "$TS_DIR/tmp" ] &&
-        [ ! -L "$TS_DIR/settings.sh" ] || return 1
-    for file in "$work"/bin/* "$work"/settings.sh "$work"/scripts/*; do
+        [ ! -L "$TS_DIR/generations/state.json" ] &&
+        [ ! -L "$TS_DIR/bin/install-boot" ] &&
+        { [ -f "$TS_DIR/generations/state.json" ] || [ -s "$TS_DIR/bin/install-boot" ]; } || return 1
+    upgrade_reason="Trust bootstrap differs"
+    if [ "$channel" = local ]; then
+        [ ! -e "$TS_DIR/bin/bootstrap.json" ] && [ ! -L "$TS_DIR/bin/bootstrap.json" ] || return 1
+    fi
+    for file in "$work"/bin/*; do
         file=${file#"$work"/}
-        [ "$file" != scripts/tailscaled.receive ] || continue
+        # The active daemon may already be newer than the module seed.
+        # Its journal and live digest are independently verified under lock below.
+        if [ "$file" = bin/tailscaled ] && [ -f "$TS_DIR/generations/state.json" ]; then continue; fi
+        upgrade_reason="Runtime component differs ($file)"
         [ -f "$TS_DIR/$file" ] && [ ! -L "$TS_DIR/$file" ] &&
             cmp -s "$work/$file" "$TS_DIR/$file" || return 1
     done
-    [ -f "$TS_SCRIPTS_DIR/tailscaled.receive" ] && [ ! -L "$TS_SCRIPTS_DIR/tailscaled.receive" ]
+    for file in "$work"/settings.sh "$work"/scripts/*; do
+        file=${file#"$work"/}
+        upgrade_reason="Missing or linked runtime component ($file)"
+        [ -f "$TS_DIR/$file" ] && [ ! -L "$TS_DIR/$file" ] || return 1
+        [ "$file" = scripts/tailscaled.receive ] ||
+            cmp -s "$work/$file" "$TS_DIR/$file" || refresh_scripts=yes
+    done
+}
+
+stage_scripts() {
+    candidate="$MODPATH/runtime.next"
+    mkdir "$candidate" "$candidate/scripts" || return 1
+    for src in "$work"/settings.sh "$work"/scripts/*; do
+        rel=${src#"$work"/}
+        cp "$src" "$candidate/$rel" && cmp -s "$src" "$candidate/$rel" || return 1
+    done
+    (cd "$candidate" && sha256sum settings.sh scripts/*) > "$MODPATH/runtime.sha256" &&
+        cat /proc/sys/kernel/random/boot_id > "$MODPATH/runtime.boot" &&
+        [ -s "$MODPATH/runtime.boot" ] && [ -s "$MODPATH/runtime.sha256" ]
 }
 
 [ "$ARCH" = arm64 ] || abort "Only ARM64 module builds are available."
 [ ! -L "$TS_DIR" ] || abort "Linked installation path"
 mkdir -p "$TS_DIR" || abort "Cannot prepare private storage."
+[ ! -e "$TS_DIR/.service-swap" ] && [ ! -L "$TS_DIR/.service-swap" ] || abort "Service activation interrupted. Boot the last promoted module to recover before retrying."
 work=$(mktemp -d "$TS_DIR/.install.XXXXXXXX") || abort "Cannot stage installation."
 if ! stage_inputs; then
     rm -rf "$work"
     abort "Module input check failed ($stage_step). Existing runtime retained. Check ZIP checksum and free space."
 fi
 ui_print "- Verified ARM64 module inputs."
+# Decide before the prompt without holding any locks. Recheck under locks.
+if [ -d "$TS_DIR/bin" ] && ! refresh_eligible; then
+    ui_print "- $upgrade_reason. Checking whether migration is safe."
+    if [ ! -L "$TS_DIR/supervisor.lock" ] && [ ! -L "$TS_DIR/receiver.lock" ]; then
+        (exec 6>>"$TS_DIR/supervisor.lock" 7>>"$TS_DIR/receiver.lock"
+         flock -n 1 >&6 && flock -n 1 >&7) ||
+            abort "$upgrade_reason. Active service requires migration. Disable Reborn, reboot and retry without uninstalling."
+    fi
+fi
 choose_companion
+if [ "$install_app" = yes ]; then
+    ui_print "- Companion package: $APP_PACKAGE"
+    for legacy in com.paras.tailbridge com.paras.tailbridge.dev; do
+        if timeout 5 pm path --user 0 "$legacy" 2>/dev/null | grep -q '^package:'; then
+            ui_print "- $legacy is a separate app. Its data will stay there. Verify the new app before retiring it."
+        fi
+    done
+fi
 for entry in update.lock lifecycle.lock transfer.lock receive-sweep.lock supervisor.lock receiver.lock generations bin scripts app settings.sh; do
     [ ! -L "$TS_DIR/$entry" ] || abort "Linked runtime path"
 done
@@ -190,10 +236,19 @@ flock -n 1 >&5 || abort "Inbox check active. Retry in a moment."
 refresh=no
 if refresh_eligible; then
     refresh=yes
-    ui_print "- Same engine and runtime. Receiver changes will apply at reboot."
+    if [ "$refresh_scripts" = yes ]; then
+        ui_print "- Compatible runtime. Service changes will activate after reboot."
+    else
+        ui_print "- Same controller and service scripts. Keeping the running engine."
+    fi
 else
     flock -n 1 >&6 && flock -n 1 >&7 ||
-        abort "Runtime differs. Disable Reborn in the manager, reboot, then retry without uninstalling."
+        abort "$upgrade_reason. Active service cannot be replaced live. Disable Reborn, reboot and retry without uninstalling."
+    if [ ! -d "$TS_DIR/bin" ]; then
+        ui_print "- Preparing a new installation or restoring a retained installation."
+    else
+        ui_print "- $upgrade_reason. Checking stopped installation."
+    fi
     # Old installations may not participate in any of the current locks.
     check_processes() {
         while read -r pid command args; do
@@ -275,7 +330,7 @@ if [ -f "$TS_DIR/generations/state.json" ]; then
         abort "Recover the pending daemon update before installing"
     case "$active" in ''|*[!0-9a-f]*) abort "Invalid generation identifier" ;; esac
     [ "${#active}" = 64 ] || abort "Invalid generation length"
-    verified "$work/bin/tailscaled" "$active" ||
+    [ "${refresh:-no}" = yes ] || verified "$work/bin/tailscaled" "$active" ||
         abort "Retained generation differs from this build. Preserve it and qualify an explicit transition."
     generation="$TS_DIR/generations/$active"
     verified "$generation" "$active" || abort "Committed generation unavailable"
@@ -293,11 +348,15 @@ mkdir -p "$SERVICE_DIR" "$MODPATH/system/bin/" || abort "Unable to prepare modul
 unzip -qqo "$ZIPFILE" -x 'META-INF/*' 'tailscale/*' -d "$MODPATH" || abort "Cannot extract module"
 
 if [ "$refresh" = yes ]; then
-    receiver_digest=$(sha256sum "$work/scripts/tailscaled.receive") || abort "Cannot hash receiver"
-    cp "$work/scripts/tailscaled.receive" "$MODPATH/receiver.next" &&
-        cmp -s "$work/scripts/tailscaled.receive" "$MODPATH/receiver.next" &&
-        chmod 0600 "$MODPATH/receiver.next" &&
-        printf '%s\n' "${receiver_digest%% *}" > "$MODPATH/receiver.sha256" || abort "Cannot stage receiver for reboot"
+    if [ "$refresh_scripts" = yes ]; then
+        stage_scripts || abort "Could not stage service files. Check free space and retry."
+    else
+        receiver_digest=$(sha256sum "$work/scripts/tailscaled.receive") || abort "Cannot hash receiver"
+        cp "$work/scripts/tailscaled.receive" "$MODPATH/receiver.next" &&
+            cmp -s "$work/scripts/tailscaled.receive" "$MODPATH/receiver.next" &&
+            chmod 0600 "$MODPATH/receiver.next" &&
+            printf '%s\n' "${receiver_digest%% *}" > "$MODPATH/receiver.sha256" || abort "Cannot stage receiver for reboot"
+    fi
 fi
 
 # Classify state before writing a migrated preference. Never source old shell.
@@ -347,21 +406,41 @@ if [ -d "$TS_DIR" ]; then
     fi
     [ ! -L "$TS_DIR/backups" ] || abort "Unexpected linked backup directory"
     mkdir -p "$TS_DIR/backups" || abort "Backup directory unavailable"
-    backup=$(mktemp -d "$TS_DIR/backups/install.XXXXXXXX") || abort "Cannot stage backup"
-    printf '%s\n' "${backup##*/}" > "$work/pending" &&
-        mv "$work/pending" "$pending" || abort "Cannot journal installation"
-    for part in bin scripts settings.sh app; do
-        if [ "${refresh:-no}" = yes ] && [ "$part" != app ]; then continue; fi
-        [ ! -L "$TS_DIR/$part" ] || abort "Unexpected linked runtime"
-        if [ ! -e "$TS_DIR/$part" ]; then
-            : > "$backup/absent-$part" || install_failed
-            continue
+    if [ "${refresh:-no}" = yes ]; then
+        # App-only changes must never leave the active service blocked by
+        # an interrupted runtime installation. Only move the prepared APK.
+        if [ "${install_app:-yes}" = yes ]; then
+            mkdir -p "$TS_DIR/app" || abort "Cannot prepare companion directory"
+            for marker in TailBridge.apk replacement-pending replacement-accepted; do
+                target="$TS_DIR/app/$marker"
+                [ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } ||
+                    abort "Unexpected companion storage layout"
+            done
+            if [ -e "$TS_DIR/app/replacement-pending" ]; then
+                backup=$(mktemp -d "$TS_DIR/backups/install.XXXXXXXX") || abort "Cannot save previous status"
+                mkdir "$backup/app" && : > "$backup/app/replacement-pending" || abort "Cannot record interrupted replacement"
+            fi
+            : > "$TS_DIR/app/replacement-pending" &&
+                rm -f "$TS_DIR/app/replacement-accepted" &&
+                mv -f "$work/TailBridge.apk" "$TS_DIR/app/TailBridge.apk" ||
+                abort "Cannot stage companion. Retry the same ZIP."
         fi
-        mv "$TS_DIR/$part" "$backup/" || install_failed
-    done
+    else
+        backup=$(mktemp -d "$TS_DIR/backups/install.XXXXXXXX") || abort "Cannot stage backup"
+        printf '%s\n' "${backup##*/}" > "$work/pending" &&
+            mv "$work/pending" "$pending" || abort "Cannot journal installation"
+        for part in bin scripts settings.sh app; do
+            [ ! -L "$TS_DIR/$part" ] || abort "Unexpected linked runtime"
+            if [ ! -e "$TS_DIR/$part" ]; then
+                : > "$backup/absent-$part" || install_failed
+                continue
+            fi
+            mv "$TS_DIR/$part" "$backup/" || install_failed
+        done
+    fi
 fi
 
-ui_print "- Activating staged files..."
+ui_print "- Preparing the selected components..."
 for part in bin scripts settings.sh; do
     [ "${refresh:-no}" != yes ] || break
     mv "$work/$part" "$TS_DIR/$part" || install_failed
@@ -373,7 +452,7 @@ if [ -z "${install_app:-}" ]; then
     install_app=yes
     [ ! -f "$TS_DIR/.skip-tailbridge" ] || install_app=no
 fi
-if [ "$install_app" = yes ]; then
+if [ "$install_app" = yes ] && [ "${refresh:-no}" != yes ]; then
     mkdir "$TS_DIR/app" &&
         mv "$work/TailBridge.apk" "$TS_DIR/app/TailBridge.apk" &&
         : > "$TS_DIR/app/replacement-pending" || install_failed
@@ -458,9 +537,11 @@ echo "/data/adb/modules/${_ts_id}" > "$TS_DIR/module-dir" 2>/dev/null || true
 
 # Retain recognized historical registrations beside the prior runtime. They
 # must be recoverable with it if installation is interrupted before commit.
-legacy_boot "$SERVICE_DIR" general-boot retire && legacy_boot "$KSU_SERVICE_DIR" ksu-boot retire ||
-    install_failed
-rm "$pending" || install_failed
+if [ "$refresh" != yes ]; then
+    legacy_boot "$SERVICE_DIR" general-boot retire && legacy_boot "$KSU_SERVICE_DIR" ksu-boot retire ||
+        install_failed
+    rm "$pending" || install_failed
+fi
 if [ "$install_app" = yes ]; then
     rm -f "$TS_DIR/.skip-tailbridge" || abort "Cannot save companion preference"
 else
@@ -485,14 +566,25 @@ if [ -f "$TS_DIR/.skip-tailbridge" ]; then
     ui_print "- CLI-only mode. Existing applications left untouched."
 elif [ -f "$TS_DIR/app/replacement-pending" ] && [ -s "$APP_APK" ] && [ ! -L "$APP_APK" ]; then
     set_perm "$APP_APK" 0 0 0644
-    if previous_install_matches || { pm install -r --pkg "${APP_PACKAGE:-com.tailbridge}" -S "$(wc -c < "$APP_APK")" < "$APP_APK" && installed_matches; }; then
+    pm_report=$(mktemp "$TS_DIR/app/.pm.XXXXXXXX") || abort "Cannot record Android installation result."
+    if previous_install_matches || { pm install -r --pkg "${APP_PACKAGE:-com.tailbridge}" -S "$(wc -c < "$APP_APK")" < "$APP_APK" >"$pm_report" 2>&1 && installed_matches; }; then
         mv "$TS_DIR/app/replacement-pending" "$TS_DIR/app/replacement-accepted" ||
             ui_print "! Cannot clear replacement marker. Verify the installed companion."
-        ui_print "  TailBridge installed."
+        ui_print "  TailBridge installed. Exact APK verified for user 0."
     else
-        ui_print "! TailBridge replacement unverified. Mixed versions possible. Retry the same signed ZIP after resolving the cause. Keep the existing app and data."
-        ui_print "! Check Package Manager output, free space, signing identity and version."
+        if [ "${APP_PACKAGE:-com.tailbridge}" = com.tailbridge.dev ]; then
+            ui_print "! This Dev APK can only update com.tailbridge.dev signed with the same development key."
+        fi
+        case "$(head -c 2048 "$pm_report")" in
+            *UPDATE_INCOMPATIBLE*|*SIGNATURE*|*CERTIFICATES*)
+                ui_print "! ${APP_PACKAGE:-com.tailbridge} signing conflict. Use an APK signed by the original key. Keep the existing app." ;;
+            *VERSION_DOWNGRADE*) ui_print "! Installed app is newer. Use an equal or higher version code." ;;
+            *INSUFFICIENT_STORAGE*) ui_print "! Android needs more space. Free storage and retry." ;;
+            *Success*) ui_print "! Android accepted the request but installed bytes could not be verified. Check the app after reboot." ;;
+            *) ui_print "! TailBridge replacement unverified. Check Android package compatibility and available storage." ;;
+        esac
     fi
+    rm -f "$pm_report"
 else
     ui_print "! Staged TailBridge unavailable. Existing application retained."
 fi

@@ -72,7 +72,8 @@ Open a document on your computer from your phone without sending it first. Try o
 **This release is in development.** Wait for a signed module ZIP before installing. [Published packages](https://github.com/paras-moharle/tailscaled-reborn/releases) have their own instructions.
 
 > [!IMPORTANT]
-> **Already running a Tailscale module?** Disable it in Magisk or KernelSU and reboot first. If you’re upgrading Reborn, leave it installed to preserve your login. [Read the migration steps](docs/install.md#upgrade-from-v1) before removing any module.
+> **Updating Reborn?** For a compatible installation, flash the ZIP directly and reboot once. Finish transfers first. Moving from a [legacy module](docs/install.md#upgrade-from-v1)? Disable it and reboot before upgrading in place. Uninstalling can erase your login.
+
 
 | Requirement | Details |
 | --- | --- |

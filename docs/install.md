@@ -13,7 +13,9 @@
 
 ## If a module is already installed
 
-Finish transfers and keep a local recovery path. Disable the old Tailscale module in your root manager and reboot. The phone may be unreachable over Tailscale while it is disabled.
+**Current Reborn installation** · Finish transfers and wait for engine updates to finish. Keep your last working Full ZIP. Install the compatible ZIP over the enabled module, including when reinstalling the same version. Reboot once after the manager finishes. The installer checks the controller, engine and saved state before allowing a live refresh. Changed service scripts take effect at boot. A separate authenticated engine update can activate independently of the module when configured.
+
+**Older or competing module** · Disable it and reboot first if migrating from the legacy layout or when the installer reports an incompatible active service. This temporarily disconnects the phone. A different retained engine or pending recovery may need a matching build or recovery even after reboot. Keep the existing data.
 
 - For **Reborn v1**, keep the disabled module installed and [upgrade in place](#upgrade-from-v1). Do not tap Remove.
 - For **another module**, check which files its uninstaller removes before you decide to remove it. Keep it disabled during migration. Do not assume it can safely share enrollment or a data directory with Reborn.
@@ -27,6 +29,12 @@ If the installer still detects a running service, stop. Check the other module�
 3. Check that the new Reborn module is enabled and reboot. Open TailBridge, allow root and check the account before signing in. Without the app, [use Termux](usage.md). Open the authentication URL privately and check the server name.
 4. Check the connection on Home, then reach a known peer. Run `reborn doctor` and `reborn receiver` if background operation is unclear. A running process alone cannot prove reachability.
 5. Allow notifications for alerts if desired. Grant storage access when working with a folder. Receiving continues even when alerts are off.
+
+### Did the app update?
+
+Volume Up requests installation or replacement for the primary Android user. Android requires the same package, a compatible signing certificate and an acceptable version code. An app update can finish before the module activates. A pending result means the installer could not verify the installed APK. Reboot and check `reborn doctor`. If verification still fails, retain the app and use a matching signed build. A different Dev certificate cannot update an existing Dev installation. Uninstalling may destroy app data and grants.
+
+Volume Down leaves any installed app alone and remembers the preference. A later Volume Up opts back in. If installation stops before package installation, no replacement was attempted. Keep the original ZIP and retry only after resolving the reported issue.
 
 ## Upgrade from v1
 
